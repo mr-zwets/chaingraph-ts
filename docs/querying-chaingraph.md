@@ -56,7 +56,26 @@ Note on multi-network block tips: `block(where: { accepted_by: { node: { name: {
 order_by: { height: desc }, limit: 1)` walks `block` from the highest height downwards and probes
 `node_block` per row. On a multi-network instance where one chain is far ahead of another (for
 example mainnet next to chipnet), querying the shorter chain's tip scans every block above it
-(~600k rows, taking several seconds on stock Chaingraph).
+(~600k rows, taking several seconds on stock Chaingraph). Instances exposing
+`node_block.block_height` answer the same lookup in ~0.3ms via `node.accepted_blocks`;
+`getLatestBlock()` and `getBlockHeight()` detect and use that fast path automatically via
+`client.getCapabilities()`.
+
+## Optional schema fast paths (`getCapabilities()`)
+
+Extended Chaingraph instances may expose schema-level fast paths beyond stock Chaingraph:
+
+- **`unspent_output(node_name)`:** backed by per-node partial category indexes, cutting
+  token-category UTXO scans from several seconds to tens of milliseconds. Used automatically by
+  `getUtxosForTokenCategory()`.
+- **`node_block.block_height`:** indexed `(node_internal_id, block_height desc)`, cutting
+  multi-network tip lookups from several seconds to sub-millisecond. Used automatically by
+  `getLatestBlock()` and `getBlockHeight()`.
+
+`client.getCapabilities()` checks both in a single cached GraphQL `__type` introspection query
+and downgrades transparently if a backend behind the endpoint rejects a fast-path field (for
+example after a blue/green DNS switch). Pass `capabilities` in `ChaingraphClientOptions` to skip
+introspection when targeting a known instance.
 
 ## Order by accepted blocks, not `internal_id`
 

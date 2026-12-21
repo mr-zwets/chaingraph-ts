@@ -16,16 +16,18 @@ import {
   type ClientOptions
 } from 'graphql-ws';
 import {
-  getLatestBlockheight,
+  getLatestBlock,
   getRawTransaction,
   getUtxosForAddress,
   getUtxosForLockingBytecode,
+  getUtxosForTokenCategory,
   sendRawTransaction,
   type UtxoQueryOptions
 } from './chaingraphHelpers.js';
+import { introspectCapabilities, type ChaingraphCapabilities } from './capabilities.js';
 import { ChaingraphNodeResolutionError, ChaingraphSubscriptionError } from './errors.js';
 import { queryChaingraphNodes } from './queries.js';
-import { documentName, runQuery } from './runQuery.js';
+import { documentName, runDedupedQuery, runQuery, type RunQueryOptions } from './runQuery.js';
 
 // Urql has no timeout of its own, so one is applied by wrapping fetch.
 function timeoutFetch(timeoutMs?: number) {
@@ -66,6 +68,8 @@ export interface ChaingraphClientOptions {
   retry?: Partial<RetryExchangeOptions> | false;
   /** Passed to the graphql-ws client used for subscriptions. */
   wsOptions?: Partial<ClientOptions>;
+  /** Override schema capability detection (skips introspection when all flags are specified). */
+  capabilities?: Partial<ChaingraphCapabilities>;
 }
 
 // Only network errors are retried; a GraphQL error is deterministic and retrying it just waits.
@@ -86,6 +90,8 @@ export class ChaingraphClient {
 
   private wsClient: WSClient;
   private resolvedNode?: Promise<ChaingraphNode | undefined>;
+  private detectedCapabilities?: Promise<ChaingraphCapabilities>;
+  private readonly inFlightQueries = new Map<string, Promise<unknown>>();
 
   constructor(
     chaingraphUrl: string,
@@ -146,6 +152,20 @@ export class ChaingraphClient {
     context?: Partial<OperationContext>
   ): OperationResultSource<OperationResult<Data, Variables>> {
     return this.client.query(query, variables, context);
+  }
+
+  /**
+   * Executes a GraphQL query and returns its `data`, throwing `ChaingraphQueryError` on
+   * transport or GraphQL errors. Concurrent identical calls share one in-flight HTTP request
+   * unless `{ fresh: true }` or a per-call `context` is passed.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  runQuery<Data = any, Variables extends AnyVariables = AnyVariables>(
+    query: DocumentInput<Data, Variables>,
+    variables: Variables,
+    options?: RunQueryOptions
+  ): Promise<Data> {
+    return runDedupedQuery(this.inFlightQueries, this.client, query, variables, options);
   }
 
   // Expose the subscribe method as a class method
@@ -254,6 +274,56 @@ export class ChaingraphClient {
     );
   }
 
+  /**
+   * Detects optional schema fast paths (`unspent_output`, `node_block.block_height`) via a single
+   * cached GraphQL introspection query. Any flags set in `options.capabilities` take precedence;
+   * if both flags are configured explicitly, no introspection query is sent.
+   *
+   * On a transient introspection error, warns once, clears the cache so the next call retries,
+   * and returns `false` for unconfigured flags so callers fall back safely to stock queries.
+   */
+  async getCapabilities(): Promise<ChaingraphCapabilities> {
+    const overrides = this.options.capabilities;
+    if (overrides?.unspentOutput !== undefined && overrides?.nodeBlockHeight !== undefined) {
+      return {
+        unspentOutput: overrides.unspentOutput,
+        nodeBlockHeight: overrides.nodeBlockHeight
+      };
+    }
+
+    const pending = (this.detectedCapabilities ??= introspectCapabilities(this.client));
+    try {
+      const detected = await pending;
+      return {
+        unspentOutput: overrides?.unspentOutput ?? detected.unspentOutput,
+        nodeBlockHeight: overrides?.nodeBlockHeight ?? detected.nodeBlockHeight
+      };
+    } catch (error) {
+      if (this.detectedCapabilities === pending) this.detectedCapabilities = undefined;
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `chaingraph-ts: capability introspection failed (${reason}); falling back to stock queries`
+      );
+      return {
+        unspentOutput: overrides?.unspentOutput ?? false,
+        nodeBlockHeight: overrides?.nodeBlockHeight ?? false
+      };
+    }
+  }
+
+  /**
+   * Downgrades a cached capability flag to `false` when a backend behind the endpoint (e.g. after
+   * a blue/green DNS switch) rejects a fast-path document for a missing field.
+   */
+  downgradeCapability(flag: keyof ChaingraphCapabilities) {
+    const previous = this.detectedCapabilities;
+    this.detectedCapabilities = (
+      previous
+        ? previous.catch(() => ({ unspentOutput: false, nodeBlockHeight: false }))
+        : Promise.resolve({ unspentOutput: false, nodeBlockHeight: false })
+    ).then(current => ({ ...current, [flag]: false }));
+  }
+
   async sendRawTransaction(rawTransactionHex: string){
     return await sendRawTransaction.call(this, rawTransactionHex)
   }
@@ -263,9 +333,13 @@ export class ChaingraphClient {
     return await getRawTransaction.call(this, txid);
   }
 
+  async getLatestBlock() {
+    return await getLatestBlock.call(this);
+  }
+
   async getBlockHeight() {
-    const block = await getLatestBlockheight.call(this);
-    return block ? Number(block.height) : undefined;
+    const block = await getLatestBlock.call(this);
+    return block?.height;
   }
 
   async getUtxosForAddress(address: string, options?: UtxoQueryOptions){
@@ -274,5 +348,9 @@ export class ChaingraphClient {
 
   async getUtxosForLockingBytecode(lockingBytecode: string, options?: UtxoQueryOptions){
     return await getUtxosForLockingBytecode.call(this, lockingBytecode, options)
+  }
+
+  async getUtxosForTokenCategory(tokenCategory: string, options?: UtxoQueryOptions){
+    return await getUtxosForTokenCategory.call(this, tokenCategory, options)
   }
 }

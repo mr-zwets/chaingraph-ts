@@ -2,10 +2,19 @@ import type { ChaingraphClient } from "./ChaingraphClient.js";
 import { binToHex, cashAddressToLockingBytecode } from "@bitauth/libauth";
 import { byteaToHex, hexesToTextArray, hexToBytea, lockingBytecodePrefix } from "./bytea.js";
 import {
+  isMissingFieldError,
+  NODE_BLOCK_HEIGHT_FIELD,
+  UNSPENT_OUTPUT_FIELD
+} from "./capabilities.js";
+import {
   mutationSendRawTransaction,
   queryLatestBlock,
   queryLatestBlockForNode,
+  queryLatestBlockForNodeFast,
   queryRawTransaction,
+  queryTokenUtxosFilteredByNode,
+  queryTokenUtxosFromUnspentOutput,
+  queryTokenUtxosUnfiltered,
   queryUtxosFilteredByNode,
   queryUtxosUnfiltered
 } from "./queries.js";
@@ -28,9 +37,25 @@ export interface ChaingraphUtxo {
   nonfungible_token_capability: 'none' | 'mutable' | 'minting' | null;
 }
 
+export interface ChaingraphBlock {
+  hash: string;
+  height: number;
+  timestamp: number;
+}
+
 function byteaToHexOrNull(value: string | null | undefined) {
   if (value === null || value === undefined) return null;
   return byteaToHex(value);
+}
+
+function normalizeUtxo(output: ChaingraphUtxo): ChaingraphUtxo {
+  return {
+    ...output,
+    transaction_hash: byteaToHex(output.transaction_hash),
+    locking_bytecode: byteaToHex(output.locking_bytecode),
+    token_category: byteaToHexOrNull(output.token_category),
+    nonfungible_token_commitment: byteaToHexOrNull(output.nonfungible_token_commitment)
+  };
 }
 
 // Resolves the node to filter by, or undefined when filtering is off or unavailable.
@@ -99,13 +124,66 @@ export async function getUtxosForLockingBytecode(
     output => `${output.transaction_hash}:${output.output_index}`
   )
 
-  return outputs.map(output => ({
-    ...output,
-    transaction_hash: byteaToHex(output.transaction_hash),
-    locking_bytecode: byteaToHex(output.locking_bytecode),
-    token_category: byteaToHexOrNull(output.token_category),
-    nonfungible_token_commitment: byteaToHexOrNull(output.nonfungible_token_commitment)
-  }))
+  return outputs.map(normalizeUtxo)
+}
+
+export async function getUtxosForTokenCategory(
+  this: ChaingraphClient,
+  tokenCategoryHex: string,
+  options?: UtxoQueryOptions
+) {
+  const tokenCategory = hexToBytea(tokenCategoryHex)
+  const node = await nodeToFilterBy(this, options)
+
+  const pageTokenUtxos = async (useUnspentOutput: boolean) => {
+    const fetchPage = async (
+      limit: number,
+      cursor: { transactionHash: string; outputIndex: string }
+    ) => {
+      const cursorVars = {
+        afterTransactionHash: cursor.transactionHash,
+        afterOutputIndex: cursor.outputIndex
+      }
+      if (node && useUnspentOutput) {
+        const variables = { tokenCategory, node, limit, ...cursorVars }
+        return (
+          await runQuery(this.client, queryTokenUtxosFromUnspentOutput, variables)
+        ).unspent_output
+      }
+      if (node) {
+        const variables = { tokenCategory, node, limit, ...cursorVars }
+        return (await runQuery(this.client, queryTokenUtxosFilteredByNode, variables)).output
+      }
+      const variables = { tokenCategory, limit, ...cursorVars }
+      return (await runQuery(this.client, queryTokenUtxosUnfiltered, variables)).output
+    }
+    return paginateKeyset<ChaingraphUtxo, { transactionHash: string; outputIndex: string }>(
+      { transactionHash: '\\x', outputIndex: '-1' },
+      fetchPage,
+      last => ({ transactionHash: last.transaction_hash, outputIndex: last.output_index }),
+      output => `${output.transaction_hash}:${output.output_index}`
+    )
+  }
+
+  let outputs: ChaingraphUtxo[]
+  if (node) {
+    const { unspentOutput } = await this.getCapabilities()
+    if (unspentOutput) {
+      try {
+        outputs = await pageTokenUtxos(true)
+      } catch (error) {
+        if (!isMissingFieldError(error, UNSPENT_OUTPUT_FIELD)) throw error
+        this.downgradeCapability('unspentOutput')
+        outputs = await pageTokenUtxos(false)
+      }
+    } else {
+      outputs = await pageTokenUtxos(false)
+    }
+  } else {
+    outputs = await pageTokenUtxos(false)
+  }
+
+  return outputs.map(normalizeUtxo)
 }
 
 export async function sendRawTransaction(
@@ -141,19 +219,38 @@ export async function getRawTransaction(
   return transaction[0]?.encoded_hex ?? undefined
 }
 
-export async function getLatestBlockheight(
-  this: ChaingraphClient
-) {
-  const node = await this.resolveNode()
+function toChaingraphBlock(
+  block: { hash: string; height: string; timestamp: string } | undefined
+): ChaingraphBlock | undefined {
+  if (!block) return undefined
+  return {
+    hash: byteaToHex(block.hash),
+    height: Number(block.height),
+    timestamp: Number(block.timestamp)
+  }
+}
 
-  let blocks
-  if (node) {
-    blocks = (await runQuery(this.client, queryLatestBlockForNode, { node: node.name })).block
-  } else {
-    blocks = (await runQuery(this.client, queryLatestBlock, {})).block
+export async function getLatestBlock(
+  this: ChaingraphClient
+): Promise<ChaingraphBlock | undefined> {
+  const node = await this.resolveNode()
+  if (!node) {
+    const { block } = await runQuery(this.client, queryLatestBlock, {})
+    return toChaingraphBlock(block[0])
   }
 
-  const block = blocks[0]
-  if (!block) return undefined
-  return { ...block, hash: byteaToHex(block.hash) }
+  const { nodeBlockHeight } = await this.getCapabilities()
+  if (nodeBlockHeight) {
+    try {
+      const data = await runQuery(this.client, queryLatestBlockForNodeFast, { node: node.name })
+      const rawBlock = data.node[0]?.accepted_blocks[0]?.block ?? undefined
+      return toChaingraphBlock(rawBlock)
+    } catch (error) {
+      if (!isMissingFieldError(error, NODE_BLOCK_HEIGHT_FIELD)) throw error
+      this.downgradeCapability('nodeBlockHeight')
+    }
+  }
+
+  const { block } = await runQuery(this.client, queryLatestBlockForNode, { node: node.name })
+  return toChaingraphBlock(block[0])
 }
