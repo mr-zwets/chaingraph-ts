@@ -2,6 +2,15 @@
   "name": "chaingraph-ts",
   "version": "0.3.0",
   "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./docs/*": "./docs/*",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "docs"
@@ -22,21 +31,21 @@
   "description": "Chaingraph-ts is a TypeScript library that simplifies using Chaingraph by providing type-safe GraphQL interactions and helper functions.",
   "dependencies": {
     "@bitauth/libauth": "^3.0.0",
-    "@urql/core": "^6.0.3",
+    "@urql/core": "^6.0.4",
     "@urql/exchange-retry": "^2.0.0",
-    "gql.tada": "^1.11.3",
-    "graphql-ws": "^6.2.1"
+    "gql.tada": "^1.11.6",
+    "graphql-ws": "^6.5.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.13.4",
-    "eslint": "^10.10.0",
-    "globals": "^17.4.0",
-    "graphql": "^16.13.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "graphql": "^16.14.2",
     "shx": "^0.4.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.70.0",
-    "vitest": "^5.0.0"
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=22.0.0"

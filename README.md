@@ -14,7 +14,7 @@ Prebuilt Helper Functions: Includes ready-to-use functions for common tasks, suc
 
 Correct by Default: UTXO queries use Chaingraph's indexed `search_output`, exclude replaced and orphaned transactions, and are scoped to a single indexed node, so results do not mix networks. See [docs/querying-chaingraph.md](./docs/querying-chaingraph.md).
 
-No Setup Required: Start quickly without the need to configure the generated types and the graphQl client configuartion manually.
+No Setup Required: Start quickly without the need to configure the generated types and the GraphQL client configuration manually.
 
 ## Details
 

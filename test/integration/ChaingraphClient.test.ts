@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
 import { ChaingraphClient, graphql } from '../../src/index.js'
 
 describe('test the ChaingraphClient wrapper functions', () => {
   const chaingraphUrl = "https://gql.chaingraph.pat.mn/v1/graphql"
   const chaingraphClient = new ChaingraphClient(chaingraphUrl)
+
+  afterAll(async () => {
+    await chaingraphClient.close()
+  })
 
   it('should test the query wrapper', async () => {
     const queryReqAuthHead = graphql(`query authHeadTransactionId(
@@ -42,13 +46,15 @@ describe('test the ChaingraphClient wrapper functions', () => {
     let blockHeight = 0
     async function waitForFirstSubscription() {
       return new Promise<void>((resolve, reject) => {
-        chaingraphClient.subscribe(newBlockSubscription, {}).subscribe(async result => {
+        const subscription = chaingraphClient.subscribe(newBlockSubscription, {}).subscribe(async result => {
           if (result.data?.block?.[0]) {
             const { height, timestamp } = result.data.block[0];
             await handleNewBlock(Number(height), timestamp);
+            subscription.unsubscribe();
             resolve(); // Resolve the promise when the first result is received
           } else if (result.error) {
             console.error("New block subscription error:", result.error);
+            subscription.unsubscribe();
             reject(result.error); // Reject the promise if there's an error
           }
         });
