@@ -10,7 +10,7 @@
     "rootDir": "./src",
     "outDir": "./dist",
     "declaration": true,
-    "types": ["node"],
+    "types": [],
     "plugins": [ 
       { 
         "name": "gql.tada/ts-plugin", 

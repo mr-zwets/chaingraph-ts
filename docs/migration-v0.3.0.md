@@ -62,7 +62,8 @@ re-checked afterwards; the helper does both.
   retried, so a broadcast whose response timed out is not sent a second time.
 - A node lookup that fails now throws rather than falling back to unscoped, unfiltered queries.
   Set `nodeName` if you would rather keep querying through an outage of the instance's `node`
-  table; a configured name cannot mix chains.
+  table; a configured name cannot mix chains (note that `sendRawTransaction` still needs the
+  node's `internal_id` from the `node` table and will throw rather than guess node `1`).
 - `close()` disposes the websocket, so a script that subscribed can exit.
 - `subscribeWithCallback` routes subscription and callback errors to an `onError` handler.
   `subscribe` is unchanged.

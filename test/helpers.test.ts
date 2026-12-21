@@ -3,6 +3,7 @@ import { hexToBin, lockingBytecodeToCashAddress } from '@bitauth/libauth'
 import type { DocumentNode } from 'graphql'
 import {
   ChaingraphClient,
+  ChaingraphQueryError,
   type ChaingraphClientOptions,
   type ChaingraphUtxo
 } from '../src/index.js'
@@ -199,7 +200,7 @@ describe('ChaingraphClient helper methods', () => {
     expect(res.send_transaction.transaction_hash).toEqual('cc'.repeat(32))
   })
 
-  it('refuses to broadcast when a nodeName fallback lacks internalId', async () => {
+  it('raises the underlying lookup error on sendRawTransaction even when nodeName is set', async () => {
     const chaingraphClient = new ChaingraphClient('https://example.invalid/v1/graphql', {
       nodeName: 'bchn-chipnet'
     })
@@ -210,10 +211,77 @@ describe('ChaingraphClient helper methods', () => {
     chaingraphClient.client.query = query as never
     chaingraphClient.client.mutation = mutation as never
 
-    await expect(chaingraphClient.sendRawTransaction('02000000')).rejects.toThrow(
-      /refusing to fall back to node 1/
-    )
+    const err = await chaingraphClient.sendRawTransaction('02000000').catch(e => e)
+    expect(err).toBeInstanceOf(ChaingraphQueryError)
+    expect(err.message).toMatch(/node table unreachable/)
     expect(mutation).not.toHaveBeenCalled()
+  })
+
+  it('recovers internalId for sendRawTransaction after a transient node outage during reads', async () => {
+    let nodeCalls = 0
+    let sentVars: Record<string, unknown> | undefined
+    const chaingraphClient = new ChaingraphClient('https://example.invalid/v1/graphql', {
+      nodeName: 'bchn-chipnet'
+    })
+    chaingraphClient.client.query = vi.fn((doc: DocumentNode) => ({
+      toPromise: async () => {
+        const op = operationName(doc)
+        if (op === 'ChaingraphNodes') {
+          nodeCalls++
+          if (nodeCalls === 1) return { error: new Error('temporary outage') }
+          return { data: { node: [{ name: 'bchn-chipnet', internal_id: 3 }] } }
+        }
+        return { data: { search_output: [] } }
+      }
+    })) as never
+    chaingraphClient.client.mutation = vi.fn((_doc: DocumentNode, vars: Record<string, unknown>) => ({
+      toPromise: async () => {
+        sentVars = vars
+        return {
+          data: {
+            send_transaction: {
+              transaction_hash: `\\x${'ee'.repeat(32)}`,
+              validation_error_message: null,
+              validation_success: true,
+              transmission_error_message: null,
+              transmission_success: true
+            }
+          }
+        }
+      }
+    })) as never
+
+    // Read falls back to configured nodeName during transient outage without caching the failure
+    expect(await chaingraphClient.getUtxosForLockingBytecode(p2pkhBytecode)).toEqual([])
+    // Subsequent broadcast retries node lookup, recovers internalId 3, and broadcasts to it
+    const res = await chaingraphClient.sendRawTransaction('02000000')
+    expect(nodeCalls).toEqual(2)
+    expect(sentVars).toEqual({ rawTransactionHex: '02000000', nodeInternalId: 3 })
+    expect(res.send_transaction.transaction_hash).toEqual('ee'.repeat(32))
+  })
+
+  it('defaults sendRawTransaction to nodeInternalId 1 only when the instance exposes no nodes', async () => {
+    let sentVars: Record<string, unknown> | undefined
+    const { chaingraphClient } = mockClient((op, vars) => {
+      if (op === 'ChaingraphNodes') return { node: [] }
+      if (op === 'SendRawTransaction') {
+        sentVars = vars
+        return {
+          send_transaction: {
+            transaction_hash: null,
+            validation_error_message: 'bad tx',
+            validation_success: false,
+            transmission_error_message: null,
+            transmission_success: false
+          }
+        }
+      }
+      throw new Error(`unexpected op ${op}`)
+    })
+
+    const res = await chaingraphClient.sendRawTransaction('02000000')
+    expect(sentVars).toEqual({ rawTransactionHex: '02000000', nodeInternalId: 1 })
+    expect(res.send_transaction.transaction_hash).toBeNull()
   })
 
   it('paginates UTXOs using keyset cursors across multiple full pages', async () => {

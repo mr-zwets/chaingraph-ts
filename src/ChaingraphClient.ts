@@ -39,7 +39,7 @@ function timeoutFetch(timeoutMs?: number) {
 
 // Older WebSocket implementations reject http(s):// URLs, so normalize to ws(s):// by default.
 function toWebSocketUrl(url: string) {
-  return url.replace(/^http(s?):/i, 'ws$1:');
+  return url.replace(/^http(s?):\/\//i, (_, s: string) => (s ? 'wss://' : 'ws://'));
 }
 
 export type ChaingraphNetwork = 'mainnet' | 'chipnet' | 'testnet' | 'regtest';
@@ -192,7 +192,7 @@ export class ChaingraphClient {
    * Returns undefined when the instance does not expose its nodes, so callers can fall back to
    * unfiltered queries. Throws when the instance indexes several networks and none was picked.
    */
-  async resolveNode() {
+  async resolveNode(options?: { fallbackToNodeName?: boolean }) {
     const pending = (this.resolvedNode ??= this.lookUpNode());
     try {
       return await pending;
@@ -202,10 +202,10 @@ export class ChaingraphClient {
       // not leave this client unfiltered for the rest of its life. Guard against clearing a newer
       // in-flight lookup started after another concurrent caller already cleared this failure.
       if (this.resolvedNode === pending) this.resolvedNode = undefined;
-      // A configured node name cannot mix chains, so it stands in for the lookup. Without one,
-      // the failure is raised rather than quietly degrading to unscoped, unfiltered queries.
+      // A configured node name cannot mix chains, so it stands in for read lookups. Callers that
+      // require internalId (broadcasting) opt out so the underlying query error is preserved.
       const { nodeName } = this.options;
-      if (nodeName) return { name: nodeName };
+      if (nodeName && options?.fallbackToNodeName !== false) return { name: nodeName };
       throw error;
     }
   }

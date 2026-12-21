@@ -5,6 +5,12 @@ export const CHAINGRAPH_PAGE_SIZE = 1000;
 
 const KNOWN_ROW_CAPS = new Set([1000, 5000, 10000]);
 
+function assertValidPageSize(pageSize: number) {
+  if (!Number.isInteger(pageSize) || pageSize <= 0) {
+    throw new RangeError(`pageSize must be a positive integer, got ${pageSize}`);
+  }
+}
+
 function warnOnSuspiciousPageSize(pageLength: number, pageSize: number) {
   if (pageLength > pageSize) {
     console.warn(
@@ -25,6 +31,7 @@ export async function paginate<Row>(
   rowKey: (row: Row) => string,
   pageSize = CHAINGRAPH_PAGE_SIZE
 ) {
+  assertValidPageSize(pageSize);
   const rows: Row[] = [];
   const seenKeys = new Set<string>();
 
@@ -61,6 +68,7 @@ export async function paginateKeyset<Row, Cursor>(
   rowKey: (row: Row) => string,
   pageSize = CHAINGRAPH_PAGE_SIZE
 ) {
+  assertValidPageSize(pageSize);
   const rows: Row[] = [];
   const seenKeys = new Set<string>();
   let cursor = initialCursor;

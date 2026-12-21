@@ -158,7 +158,7 @@ describe('ChaingraphClient transport and subscriptions', () => {
     const received: string[] = []
     const errors: unknown[] = []
     const sub = client.subscribeWithCallback(
-      sampleQuery,
+      sampleSubscription,
       {},
       async data => {
         if (data.node[0].name === 'throw') throw new Error('callback exploded')
@@ -212,6 +212,7 @@ describe('ChaingraphClient transport and subscriptions', () => {
 
   it('normalizes http(s) URLs to ws(s) for the websocket client unless overridden', async () => {
     const seenUrls: string[] = []
+    let onAck!: () => void
     class FakeWebSocket {
       static CONNECTING = 0
       static OPEN = 1
@@ -223,12 +224,13 @@ describe('ChaingraphClient transport and subscriptions', () => {
       onclose: ((event: unknown) => void) | null = null
       constructor(url: string) {
         seenUrls.push(url)
-        setTimeout(() => this.onopen?.(), 0)
+        queueMicrotask(() => this.onopen?.())
       }
       send(raw: string) {
         const msg = JSON.parse(raw) as { type: string }
         if (msg.type === 'connection_init') {
           this.onmessage?.({ data: JSON.stringify({ type: 'connection_ack' }) })
+          onAck()
         }
       }
       close(code = 1000, reason = '') {
@@ -238,15 +240,16 @@ describe('ChaingraphClient transport and subscriptions', () => {
     }
 
     for (const [url, wsOptions] of [
-      ['https://example.invalid/v1/graphql', {}],
+      ['HTTPS://example.invalid/v1/graphql', {}],
       ['http://localhost:8088/v1/graphql', {}],
       ['https://example.invalid/v1/graphql', { url: 'wss://custom.invalid/ws' }]
     ] as const) {
+      const acked = new Promise<void>(resolve => { onAck = resolve })
       const client = new ChaingraphClient(url, {
         wsOptions: { ...wsOptions, webSocketImpl: FakeWebSocket, shouldRetry: () => false }
       })
       const sub = client.subscribe(sampleSubscription, {}).subscribe(() => {})
-      await new Promise(resolve => setTimeout(resolve, 10))
+      await acked
       sub.unsubscribe()
       await client.close()
     }

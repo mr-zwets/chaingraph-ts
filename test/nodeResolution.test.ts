@@ -113,18 +113,29 @@ describe('node resolution', () => {
       }
     }) as never
 
-    const firstA = chaingraphClient.resolveNode()
-    const firstB = chaingraphClient.resolveNode()
-    expect(calls).toEqual(1)
+    // Resolve the exact microtask interleaving where a stale concurrent failure finishes AFTER a
+    // newer lookup has already started:
+    // - rejectFirst rejects toPromise() -> runQuery (tick 1) -> lookUpNode/pending1 (tick 2).
+    // - When pending1 rejects on tick 2, firstA's catch is queued (tick 3a).
+    // - On tick 2 (after pending1 rejects, before tick 3a runs), we queue `second` (tick 3b) and
+    //   then call firstB while this.resolvedNode is still pending1, queueing firstB's catch (tick 3c).
+    // - Tick 3a clears this.resolvedNode; tick 3b starts call #2 (pending2); tick 3c runs firstB's
+    //   catch with stale pending1 — without `this.resolvedNode === pending`, tick 3c wipes pending2.
+    const firstA = chaingraphClient.resolveNode().catch(err => err)
+    let second!: ReturnType<ChaingraphClient['resolveNode']>
 
     rejectFirst(new Error('transient outage'))
-    await expect(firstA).rejects.toThrow(/transient outage/)
+    await Promise.resolve()
+    await Promise.resolve()
+    queueMicrotask(() => {
+      second = chaingraphClient.resolveNode()
+    })
+    const firstB = chaingraphClient.resolveNode().catch(err => err)
 
-    // Start a fresh lookup before firstB's rejection handler finishes
-    const second = chaingraphClient.resolveNode()
-    await expect(firstB).rejects.toThrow(/transient outage/)
+    expect(await firstA).toBeInstanceOf(Error)
+    expect(await firstB).toBeInstanceOf(Error)
 
-    // Another caller should join the in-flight second lookup rather than starting a third
+    // A third caller must join `second` (pending2) rather than triggering a third lookup
     const third = chaingraphClient.resolveNode()
     expect(calls).toEqual(2)
 

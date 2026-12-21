@@ -72,6 +72,31 @@ describe('paginate', () => {
       warn.mockRestore()
     }
   })
+
+  it('warns when a page returns more rows than the requested limit', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const pages = [rows(0, 12), []]
+      let call = 0
+      const result = await paginate(async () => pages[call++], row => row.id, 10)
+
+      expect(result).toHaveLength(12)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/returned 12 rows for limit 10/))
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('rejects non-positive or non-integer pageSize values', async () => {
+    const fetchPage = vi.fn(async () => rows(0, 1))
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(paginate(fetchPage, row => row.id, bad)).rejects.toThrow(RangeError)
+      await expect(
+        paginateKeyset('0', fetchPage, row => row.id, row => row.id, bad)
+      ).rejects.toThrow(RangeError)
+    }
+    expect(fetchPage).not.toHaveBeenCalled()
+  })
 })
 
 describe('paginateKeyset', () => {
@@ -87,6 +112,30 @@ describe('paginateKeyset', () => {
     const result = await paginateKeyset(0, fetchPage, row => row.id, row => `${row.id}`, 2)
 
     expect(result.map(row => row.id)).toEqual([1, 2, 3, 4, 5])
+  })
+
+  it('stops cleanly when a full page is followed by an empty page', async () => {
+    const pages = [rows(0, 5), []]
+    let call = 0
+    const fetchPage = vi.fn(async () => pages[call++])
+
+    const result = await paginateKeyset('-1', fetchPage, row => row.id, row => row.id, 5)
+
+    expect(fetchPage).toHaveBeenCalledTimes(2)
+    expect(result).toHaveLength(5)
+  })
+
+  it('warns when a short keyset page lands on a known Hasura row cap', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const fetchPage = vi.fn(async () => rows(0, 1000))
+      const result = await paginateKeyset('-1', fetchPage, row => row.id, row => row.id, 2000)
+
+      expect(result).toHaveLength(1000)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/common Chaingraph row cap/))
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('stops and warns if a full keyset page produces no new rows', async () => {

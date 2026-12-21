@@ -9,7 +9,6 @@ import {
   queryUtxosFilteredByNode,
   queryUtxosUnfiltered
 } from "./queries.js";
-import { ChaingraphNodeResolutionError } from "./errors.js";
 import { paginateKeyset } from "./paginate.js";
 import { runMutation, runQuery } from "./runQuery.js";
 
@@ -113,14 +112,9 @@ export async function sendRawTransaction(
   this: ChaingraphClient,
   rawTransactionHex: string
 ) {
-  const node = await this.resolveNode()
-  if (node && node.internalId === undefined) {
-    throw new ChaingraphNodeResolutionError(
-      `Cannot broadcast through node '${node.name}' without its internal_id ` +
-      `(the node lookup failed; refusing to fall back to node 1)`,
-      []
-    )
-  }
+  // Broadcasting needs the node's internal_id, so a failed node lookup must raise its real
+  // error rather than falling back to a name-only placeholder or guessing node 1.
+  const node = await this.resolveNode({ fallbackToNodeName: false })
   const returnData = await runMutation(this.client, mutationSendRawTransaction, {
     rawTransactionHex,
     // Only default to node 1 when the instance exposes no node rows at all.

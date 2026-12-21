@@ -138,7 +138,10 @@ const rows = await paginate(
 ```
 
 Offset paging needs the query to order deterministically (`order_by`), and rows can shift
-between pages as new ones land, which is what the key argument deduplicates.
+between pages as new ones land, which is what the key argument deduplicates. For mutable sets
+such as UTXOs (where an earlier row disappearing mid-scan would shift later rows past an offset),
+keyset paging on `(transaction_hash, output_index)` avoids skipping rows; `getUtxosForAddress`
+and `getUtxosForLockingBytecode` use keyset paging internally.
 
 ## Subscriptions re-run their query
 
