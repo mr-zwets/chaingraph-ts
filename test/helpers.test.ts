@@ -318,12 +318,20 @@ describe('ChaingraphClient helper methods', () => {
   it('reads block height scoped to the resolved node, or unfiltered when no nodes exist', async () => {
     const { chaingraphClient } = mockClient((op, vars) => {
       if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      if (op === 'ChaingraphCapabilities') {
+        return { queryRoot: { fields: [] }, nodeBlock: { fields: [] } }
+      }
       expect(op).toEqual('LatestBlockForNode')
       expect(vars).toEqual({ node: 'graph-mainnet' })
       return { block: [{ hash: `\\x${'dd'.repeat(32)}`, height: '912345', timestamp: '1700000000' }] }
     })
 
     expect(await chaingraphClient.getBlockHeight()).toEqual(912345)
+    expect(await chaingraphClient.getLatestBlock()).toEqual({
+      hash: 'dd'.repeat(32),
+      height: 912345,
+      timestamp: 1700000000
+    })
 
     const { chaingraphClient: emptyClient } = mockClient(op => {
       if (op === 'ChaingraphNodes') return { node: [] }
@@ -332,5 +340,6 @@ describe('ChaingraphClient helper methods', () => {
     })
 
     expect(await emptyClient.getBlockHeight()).toBeUndefined()
+    expect(await emptyClient.getLatestBlock()).toBeUndefined()
   })
 })

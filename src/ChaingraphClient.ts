@@ -1,5 +1,6 @@
 import {
   Client,
+  CombinedError,
   cacheExchange,
   fetchExchange,
   subscriptionExchange,
@@ -7,7 +8,8 @@ import {
   type DocumentInput,
   type OperationContext,
   type OperationResult,
-  type OperationResultSource
+  type OperationResultSource,
+  type VariablesInput
 } from '@urql/core';
 import { retryExchange, type RetryExchangeOptions } from '@urql/exchange-retry';
 import {
@@ -16,16 +18,22 @@ import {
   type ClientOptions
 } from 'graphql-ws';
 import {
-  getLatestBlockheight,
+  getLatestBlock,
   getRawTransaction,
   getUtxosForAddress,
   getUtxosForLockingBytecode,
+  getUtxosForTokenCategory,
   sendRawTransaction,
   type UtxoQueryOptions
 } from './chaingraphHelpers.js';
-import { ChaingraphNodeResolutionError, ChaingraphSubscriptionError } from './errors.js';
+import { introspectCapabilities, type ChaingraphCapabilities } from './capabilities.js';
+import {
+  ChaingraphNodeResolutionError,
+  ChaingraphQueryError,
+  ChaingraphSubscriptionError
+} from './errors.js';
 import { queryChaingraphNodes } from './queries.js';
-import { documentName, runQuery } from './runQuery.js';
+import { documentName, runDedupedQuery, runQuery, type RunQueryOptions } from './runQuery.js';
 
 // Urql has no timeout of its own, so one is applied by wrapping fetch.
 function timeoutFetch(timeoutMs?: number) {
@@ -66,6 +74,8 @@ export interface ChaingraphClientOptions {
   retry?: Partial<RetryExchangeOptions> | false;
   /** Passed to the graphql-ws client used for subscriptions. */
   wsOptions?: Partial<ClientOptions>;
+  /** Override schema capability detection (skips introspection when all flags are specified). */
+  capabilities?: Partial<ChaingraphCapabilities>;
 }
 
 // Only network errors are retried; a GraphQL error is deterministic and retrying it just waits.
@@ -86,6 +96,9 @@ export class ChaingraphClient {
 
   private wsClient: WSClient;
   private resolvedNode?: Promise<ChaingraphNode | undefined>;
+  private detectedCapabilities?: Promise<ChaingraphCapabilities>;
+  private readonly downgradedCapabilities = new Set<keyof ChaingraphCapabilities>();
+  private readonly inFlightQueries = new Map<string, Promise<unknown>>();
 
   constructor(
     chaingraphUrl: string,
@@ -146,6 +159,20 @@ export class ChaingraphClient {
     context?: Partial<OperationContext>
   ): OperationResultSource<OperationResult<Data, Variables>> {
     return this.client.query(query, variables, context);
+  }
+
+  /**
+   * Executes a GraphQL query and returns its `data`, throwing `ChaingraphQueryError` on
+   * transport or GraphQL errors. Concurrent identical calls share one in-flight HTTP request
+   * unless `{ fresh: true }` or a per-call `context` is passed.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  runQuery<Data = any, Variables extends AnyVariables = AnyVariables>(
+    query: DocumentInput<Data, Variables>,
+    variables: VariablesInput<Variables>,
+    options?: RunQueryOptions
+  ): Promise<Data> {
+    return runDedupedQuery(this.inFlightQueries, this.client, query, variables, options);
   }
 
   // Expose the subscribe method as a class method
@@ -254,6 +281,60 @@ export class ChaingraphClient {
     );
   }
 
+  /**
+   * Detects optional schema fast paths (`unspent_output`, `node_block.block_height`) via a single
+   * cached GraphQL introspection query. Flags set in `options.capabilities` skip introspection for
+   * those flags unless later downgraded by a backend missing-field error; if both flags are known
+   * upfront, no introspection query is sent.
+   *
+   * On a transient transport error, warns once and clears the cache so the next call retries. On a
+   * deterministic GraphQL error (such as introspection disabled), warns once and caches `false`.
+   */
+  async getCapabilities(): Promise<ChaingraphCapabilities> {
+    const overrides = this.options.capabilities;
+    const resolveFlag = (flag: keyof ChaingraphCapabilities, fallback?: boolean) => {
+      if (this.downgradedCapabilities.has(flag)) return false;
+      return overrides?.[flag] ?? fallback;
+    };
+
+    const staticUnspent = resolveFlag('unspentOutput');
+    const staticNodeBlock = resolveFlag('nodeBlockHeight');
+    if (staticUnspent !== undefined && staticNodeBlock !== undefined) {
+      return { unspentOutput: staticUnspent, nodeBlockHeight: staticNodeBlock };
+    }
+
+    if (!this.detectedCapabilities) {
+      const pending = introspectCapabilities(this.client).catch((error: unknown) => {
+        const isDeterministicGraphqlError =
+          error instanceof ChaingraphQueryError &&
+          error.cause instanceof CombinedError &&
+          error.cause.graphQLErrors.length > 0 &&
+          !error.cause.networkError;
+        // Transient network errors clear the cache so a later call retries; deterministic GraphQL
+        // errors (e.g. introspection disabled) stay cached as false to avoid hammering every call.
+        if (!isDeterministicGraphqlError && this.detectedCapabilities === pending) {
+          this.detectedCapabilities = undefined;
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `chaingraph-ts: capability introspection failed (${reason}); falling back to stock queries`
+        );
+        return { unspentOutput: false, nodeBlockHeight: false };
+      });
+      this.detectedCapabilities = pending;
+    }
+
+    const detected = await this.detectedCapabilities;
+    return {
+      unspentOutput: resolveFlag('unspentOutput', detected.unspentOutput) ?? false,
+      nodeBlockHeight: resolveFlag('nodeBlockHeight', detected.nodeBlockHeight) ?? false
+    };
+  }
+
+  private downgradeCapability(flag: keyof ChaingraphCapabilities) {
+    this.downgradedCapabilities.add(flag);
+  }
+
   async sendRawTransaction(rawTransactionHex: string){
     return await sendRawTransaction.call(this, rawTransactionHex)
   }
@@ -263,9 +344,13 @@ export class ChaingraphClient {
     return await getRawTransaction.call(this, txid);
   }
 
+  async getLatestBlock() {
+    return await getLatestBlock.call(this, flag => this.downgradeCapability(flag));
+  }
+
   async getBlockHeight() {
-    const block = await getLatestBlockheight.call(this);
-    return block ? Number(block.height) : undefined;
+    const block = await this.getLatestBlock();
+    return block?.height;
   }
 
   async getUtxosForAddress(address: string, options?: UtxoQueryOptions){
@@ -274,5 +359,14 @@ export class ChaingraphClient {
 
   async getUtxosForLockingBytecode(lockingBytecode: string, options?: UtxoQueryOptions){
     return await getUtxosForLockingBytecode.call(this, lockingBytecode, options)
+  }
+
+  async getUtxosForTokenCategory(tokenCategory: string, options?: UtxoQueryOptions){
+    return await getUtxosForTokenCategory.call(
+      this,
+      tokenCategory,
+      options,
+      flag => this.downgradeCapability(flag)
+    )
   }
 }

@@ -9,8 +9,11 @@ Type-Safe Interactions: Fully typed `graphql` function through `gql-tada` for cu
 Prebuilt Helper Functions: Includes ready-to-use functions for common tasks, such as:
 - `getRawTransaction`: Retrieve raw transaction hex by transaction ID.
 - `sendRawTransaction`: Broadcast a raw transaction to the network.
-- `getUtxosForAddress`: Fetch UTXOs for a given address.
-- `getBlockHeight`: Read the tip height of the indexed node.
+- `getUtxosForAddress` / `getUtxosForLockingBytecode`: Fetch UTXOs for an address or script.
+- `getUtxosForTokenCategory`: Fetch unspent outputs for a CashTokens category (automatically using `unspent_output` when the instance supports it).
+- `getBlockHeight` / `getLatestBlock`: Read the tip height or full tip header (`hash`, `height`, `timestamp`) of the indexed node (automatically using `node_block.block_height` when supported).
+- `runQuery`: Run a custom GraphQL query with `ChaingraphQueryError` error handling and in-flight request deduplication.
+- `getCapabilities`: Introspect whether the connected instance exposes `unspent_output` or `node_block.block_height`.
 
 Correct by Default: UTXO queries use Chaingraph's indexed `search_output`, exclude replaced and orphaned transactions, and are scoped to a single indexed node, so results do not mix networks. See [docs/querying-chaingraph.md](./docs/querying-chaingraph.md).
 
@@ -74,6 +77,10 @@ const chaingraphClient = new ChaingraphClient(chaingraphUrl, {
   headers: { authorization: "..." },
   timeoutMs: 20_000,        // urql has no timeout of its own
   retry: false,             // network errors get one retry by default (mutations never do)
+  capabilities: {           // optional: skip introspection if you know the instance's schema
+    unspentOutput: false,
+    nodeBlockHeight: false,
+  },
 })
 ```
 
@@ -120,17 +127,12 @@ const variables = {
   tokenId: hexToBytea(tokenId)
 }
 
-// 5. Use your custom query through the 'chaingraphClient'
-const resultQueryAuthHead = await chaingraphClient.query(queryReqAuthHead, variables)
+// 5. Run the query through 'runQuery' (throws ChaingraphQueryError on failure and deduplicates
+//    concurrent identical calls; pass { fresh: true } to bypass deduplication)
+const data = await chaingraphClient.runQuery(queryReqAuthHead, variables)
 
-// 6. Check and output the result (urql reports failures on .error rather than rejecting)
-if (resultQueryAuthHead.error) {
-  throw resultQueryAuthHead.error;
-}
-if (!resultQueryAuthHead.data) {
-  throw new Error("No data returned from Chaingraph query");
-}
-const authHeadTxId = resultQueryAuthHead.data.transaction?.[0].authchains?.[0].authhead?.hash
+// 6. Read the result
+const authHeadTxId = data.transaction?.[0]?.authchains?.[0]?.authhead?.hash
 if (!authHeadTxId) {
   throw new Error("No authhead found for this token");
 }

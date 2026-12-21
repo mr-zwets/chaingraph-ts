@@ -265,4 +265,92 @@ describe('ChaingraphClient transport and subscriptions', () => {
     const client = new ChaingraphClient('https://example.invalid/v1/graphql')
     await expect(client.close()).resolves.toBeUndefined()
   })
+
+  it('deduplicates concurrent identical runQuery calls without caching settled results', async () => {
+    const client = new ChaingraphClient('https://example.invalid/v1/graphql')
+    let calls = 0
+    let resolveFirst!: (value: { data: { node: { name: string }[] } }) => void
+
+    client.client.query = vi.fn(() => {
+      calls++
+      if (calls === 1) {
+        return { toPromise: () => new Promise(resolve => { resolveFirst = resolve }) }
+      }
+      return { toPromise: async () => ({ data: { node: [{ name: `call-${calls}` }] } }) }
+    }) as never
+
+    // Two concurrent identical calls (even with different variable key order) share 1 request
+    const p1 = client.runQuery(sampleQuery, { a: 1, b: 2 } as Record<string, unknown>)
+    const p2 = client.runQuery(sampleQuery, { b: 2, a: 1 } as Record<string, unknown>)
+    // { fresh: true } bypasses deduplication
+    const fresh = await client.runQuery(
+      sampleQuery,
+      { a: 1, b: 2 } as Record<string, unknown>,
+      { fresh: true }
+    )
+    expect(calls).toEqual(2)
+    expect(fresh).toEqual({ node: [{ name: 'call-2' }] })
+
+    resolveFirst({ data: { node: [{ name: 'shared' }] } })
+    expect(await p1).toEqual({ node: [{ name: 'shared' }] })
+    expect(await p2).toEqual({ node: [{ name: 'shared' }] })
+
+    // After settlement, a subsequent call issues a new request (no stale caching)
+    const after = await client.runQuery(sampleQuery, { a: 1, b: 2 } as Record<string, unknown>)
+    expect(calls).toEqual(3)
+    expect(after).toEqual({ node: [{ name: 'call-3' }] })
+  })
+
+  it('cleans up failed in-flight runQuery entries, bypasses dedup for context, and distinguishes Dates', async () => {
+    const client = new ChaingraphClient('https://example.invalid/v1/graphql')
+    let calls = 0
+    let resolveFail!: (value: { error: CombinedError }) => void
+
+    client.client.query = vi.fn((_doc: unknown, vars: Record<string, unknown>) => {
+      calls++
+      if (calls === 1) {
+        return { toPromise: () => new Promise(resolve => { resolveFail = resolve }) }
+      }
+      return {
+        toPromise: async () => ({ data: { node: [{ name: `call-${calls}-${String(vars.when ?? '')}` }] } })
+      }
+    }) as never
+
+    // Two concurrent failing calls share 1 request, both reject, and the next call retries fresh
+    const f1 = client.runQuery(sampleQuery, {} as Record<string, unknown>).catch(e => e)
+    const f2 = client.runQuery(sampleQuery, {} as Record<string, unknown>).catch(e => e)
+    resolveFail({ error: new CombinedError({ networkError: new Error('boom') }) })
+    expect(await f1).toBeInstanceOf(ChaingraphQueryError)
+    expect(await f2).toBeInstanceOf(ChaingraphQueryError)
+    expect(calls).toEqual(1)
+
+    // Subsequent call after failure runs fresh
+    expect(await client.runQuery(sampleQuery, {} as Record<string, unknown>)).toEqual({
+      node: [{ name: 'call-2-' }]
+    })
+
+    // Different Date instances must not collide into the same dedup key
+    const [d1, d2] = await Promise.all([
+      client.runQuery(sampleQuery, { when: new Date('2026-01-01T00:00:00Z') } as Record<string, unknown>),
+      client.runQuery(sampleQuery, { when: new Date('2026-01-02T00:00:00Z') } as Record<string, unknown>)
+    ])
+    expect(d1).not.toEqual(d2)
+
+    // Per-call context bypasses deduplication
+    const beforeContextCalls = calls
+    await Promise.all([
+      client.runQuery(sampleQuery, {} as Record<string, unknown>, {
+        context: { requestPolicy: 'network-only' }
+      }),
+      client.runQuery(sampleQuery, {} as Record<string, unknown>, {
+        context: { requestPolicy: 'network-only' }
+      })
+    ])
+    expect(calls - beforeContextCalls).toEqual(2)
+
+    // Circular variables never throw synchronously; fall back cleanly to async query execution
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    await expect(client.runQuery(sampleQuery, circular)).resolves.toBeDefined()
+  })
 })

@@ -1,4 +1,6 @@
+import { gql, type TypedDocumentNode } from '@urql/core';
 import { graphql } from './graphql.js';
+import type { ChaingraphUtxo } from './chaingraphHelpers.js';
 
 // Node names are instance-specific, so queries take the name as a variable.
 // 'internal_id' is what send_transaction broadcasts through.
@@ -110,6 +112,135 @@ export const queryLatestBlock = graphql(`query LatestBlock {
     timestamp
   }
 }`);
+
+interface LatestBlockForNodeFastResult {
+  node: {
+    accepted_blocks: {
+      block: { hash: string; height: string; timestamp: string } | null;
+    }[];
+  }[];
+}
+
+// Fast path for instances exposing node_block.block_height (avoids scanning other networks'
+// higher-height blocks on multi-network instances).
+export const queryLatestBlockForNodeFast = gql(`query LatestBlockForNodeFast($node: String!) {
+  node(where: { name: { _eq: $node } }, limit: 1) {
+    accepted_blocks(order_by: { block_height: desc }, limit: 1) {
+      block {
+        hash
+        height
+        timestamp
+      }
+    }
+  }
+}`) as TypedDocumentNode<LatestBlockForNodeFastResult, { node: string }>;
+
+// Unspent outputs for a token category scoped to one node (stock Chaingraph anti-join).
+export const queryTokenUtxosFilteredByNode = graphql(`query TokenUtxosFilteredByNode(
+  $tokenCategory: bytea!
+  $node: String!
+  $limit: Int
+  $afterTransactionHash: bytea!
+  $afterOutputIndex: bigint!
+) {
+  output(
+    where: {
+      token_category: { _eq: $tokenCategory }
+      _or: [
+        { transaction_hash: { _gt: $afterTransactionHash } }
+        { transaction_hash: { _eq: $afterTransactionHash }, output_index: { _gt: $afterOutputIndex } }
+      ]
+      transaction: { _or: [
+        { node_validations: { node: { name: { _eq: $node } } } }
+        { block_inclusions: { block: { accepted_by: { node: { name: { _eq: $node } } } } } }
+      ] }
+      _not: { spent_by: { transaction: { _or: [
+        { node_validations: { node: { name: { _eq: $node } } } }
+        { block_inclusions: { block: { accepted_by: { node: { name: { _eq: $node } } } } } }
+      ] } } }
+    }
+    order_by: [{ transaction_hash: asc }, { output_index: asc }]
+    limit: $limit
+  ) {
+    transaction_hash
+    output_index
+    value_satoshis
+    locking_bytecode
+    token_category
+    fungible_token_amount
+    nonfungible_token_commitment
+    nonfungible_token_capability
+  }
+}`);
+
+// Unfiltered fallback for token category UTXOs when filterReplaced is false or no nodes exist.
+export const queryTokenUtxosUnfiltered = graphql(`query TokenUtxosUnfiltered(
+  $tokenCategory: bytea!
+  $limit: Int
+  $afterTransactionHash: bytea!
+  $afterOutputIndex: bigint!
+) {
+  output(
+    where: {
+      token_category: { _eq: $tokenCategory }
+      _or: [
+        { transaction_hash: { _gt: $afterTransactionHash } }
+        { transaction_hash: { _eq: $afterTransactionHash }, output_index: { _gt: $afterOutputIndex } }
+      ]
+      _not: { spent_by: {} }
+    }
+    order_by: [{ transaction_hash: asc }, { output_index: asc }]
+    limit: $limit
+  ) {
+    transaction_hash
+    output_index
+    value_satoshis
+    locking_bytecode
+    token_category
+    fungible_token_amount
+    nonfungible_token_commitment
+    nonfungible_token_capability
+  }
+}`);
+
+interface TokenUtxosFromUnspentOutputVariables {
+  tokenCategory: string;
+  node: string;
+  limit: number;
+  afterTransactionHash: string;
+  afterOutputIndex: string;
+}
+
+// Fast path for instances exposing unspent_output(node_name) backed by per-node category indexes.
+export const queryTokenUtxosFromUnspentOutput = gql(`query TokenUtxosFromUnspentOutput(
+  $tokenCategory: bytea!
+  $node: String!
+  $limit: Int
+  $afterTransactionHash: bytea!
+  $afterOutputIndex: bigint!
+) {
+  unspent_output(
+    args: { node_name: $node }
+    where: {
+      token_category: { _eq: $tokenCategory }
+      _or: [
+        { transaction_hash: { _gt: $afterTransactionHash } }
+        { transaction_hash: { _eq: $afterTransactionHash }, output_index: { _gt: $afterOutputIndex } }
+      ]
+    }
+    order_by: [{ transaction_hash: asc }, { output_index: asc }]
+    limit: $limit
+  ) {
+    transaction_hash
+    output_index
+    value_satoshis
+    locking_bytecode
+    token_category
+    fungible_token_amount
+    nonfungible_token_commitment
+    nonfungible_token_capability
+  }
+}`) as TypedDocumentNode<{ unspent_output: ChaingraphUtxo[] }, TokenUtxosFromUnspentOutputVariables>;
 
 export const mutationSendRawTransaction = graphql(`mutation SendRawTransaction(
   $rawTransactionHex: String!
