@@ -52,6 +52,37 @@ Anything ambiguous throws `ChaingraphNodeResolutionError` listing the instance's
 than guessing. `client.resolveNode()` returns the resolved node if you need it in your own
 queries.
 
+Note on multi-network block tips: `block(where: { accepted_by: { node: { name: { _eq: $node } } } },
+order_by: { height: desc }, limit: 1)` walks `block` from the highest height downwards and probes
+`node_block` per row. On a multi-network instance where one chain is far ahead of another (for
+example mainnet next to chipnet), querying the shorter chain's tip scans every block above it
+(~600k rows, taking several seconds on stock Chaingraph).
+
+## Order by accepted blocks, not `internal_id`
+
+`internal_id` is a per-instance Postgres insertion sequence, not chain order:
+
+- A transaction inserted later (for example after a re-index or mempool relay) can have a higher
+  `internal_id` than a transaction mined in an earlier block.
+- Two Chaingraph instances indexing the same chain assign different `internal_id`s to the same
+  transaction, so an `internal_id` cursor from instance A points to the wrong position on instance
+  B after a blue/green DNS cutover.
+
+When ordering history or reading block timestamps, read `block_inclusions` filtered to the
+resolved node's accepted blocks so orphaned or replaced blocks never pollute the result:
+
+```graphql
+block_inclusions(where: { block: { accepted_by: { node: { name: { _eq: $node } } } } }) {
+  block {
+    height
+    timestamp
+  }
+}
+```
+
+Sort client-side by accepted block height ascending and transaction hash ascending (CTOR order),
+placing unconfirmed mempool transactions last.
+
 ## Chaingraph serves double spends
 
 Chaingraph stores replaced ("double-spent") and orphaned transactions and serves them like any
@@ -155,6 +186,23 @@ Subscribe to a change signal rather than to state: a `limit: 1` document ordered
 row is enough to learn that something happened, and the state itself can then be fetched once
 with a query. Subscribers sharing a document and variables share one execution, so reusing the
 same subscription across a page costs no more than one.
+
+Other subscription limitations to design around:
+
+- **Snapshot diffs, not an event log:** Because Hasura polls snapshots (~1s), multiple changes
+  between ticks collapse into the latest state; intermediate transitions are skipped.
+- **Reconnects re-emit; stalls stay silent:** After a WebSocket reconnect, Hasura pushes the
+  current snapshot again, so callbacks must be idempotent. Conversely, if the Chaingraph indexer
+  stops syncing, the subscription remains open with no error and simply stops emitting.
+- **Callbacks are not queued:** `subscribeWithCallback` does not serialize executions behind a
+  slow async callback; a new tick can invoke your callback while the previous one is still running.
+- **Auth is separate from HTTP `headers`:** `ChaingraphClient`'s `headers` option applies to HTTP
+  queries and mutations only; WebSocket subscriptions authenticate via `wsOptions.connectionParams`.
+- **Consider polling or Electrum instead:** For web dApps watching tips or contract activity,
+  lightweight HTTP polling (`setInterval` + a tiny `limit: 1` query) avoids holding open stateful
+  WebSockets and Hasura live-query slots per browser tab. For live notifications on a known
+  address or contract, an Electrum/Fulcrum server's `blockchain.scripthash.subscribe` and
+  `blockchain.headers.subscribe` give O(1) push updates with zero Chaingraph load.
 
 ## Avoid `locking_bytecode_pattern` in a `where`
 

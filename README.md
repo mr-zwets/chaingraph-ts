@@ -123,7 +123,10 @@ const variables = {
 // 5. Use your custom query through the 'chaingraphClient'
 const resultQueryAuthHead = await chaingraphClient.query(queryReqAuthHead, variables)
 
-// 6. Check and output the result
+// 6. Check and output the result (urql reports failures on .error rather than rejecting)
+if (resultQueryAuthHead.error) {
+  throw resultQueryAuthHead.error;
+}
 if (!resultQueryAuthHead.data) {
   throw new Error("No data returned from Chaingraph query");
 }
@@ -183,8 +186,10 @@ async function handleNewBlock(newBlockHeight: number, timestamp: string) {
 ```
 
 `subscribeWithCallback` sends subscription errors and anything the callback throws to the error
-handler. `subscribe` still returns the urql result source if you would rather handle the stream
-yourself.
+handler (note that slow async callbacks are not queued behind earlier ticks). `subscribe` still
+returns the urql result source if you would rather handle the stream yourself. See
+[docs/querying-chaingraph.md](./docs/querying-chaingraph.md#subscriptions-re-run-their-query)
+for Hasura subscription costs, limitations, and lighter alternatives.
 
 ## Build the library
 
