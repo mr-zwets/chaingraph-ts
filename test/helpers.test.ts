@@ -1,0 +1,219 @@
+import { describe, expect, it, vi } from 'vitest'
+import { hexToBin, lockingBytecodeToCashAddress } from '@bitauth/libauth'
+import type { DocumentNode } from 'graphql'
+import {
+  ChaingraphClient,
+  type ChaingraphClientOptions,
+  type ChaingraphUtxo
+} from '../src/index.js'
+import { operationName } from '../src/runQuery.js'
+
+const p2pkhBytecode = '76a9143fe055ae1ea27a26fa9eb52beeea22b50b68628a88ac'
+const p2sh32Bytecode = 'aa20000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f87'
+
+type MockHandler = (opName: string, variables: Record<string, unknown>) => unknown
+
+function mockClient(handler: MockHandler, options?: ChaingraphClientOptions) {
+  const chaingraphClient = new ChaingraphClient('https://example.invalid/v1/graphql', options)
+  const query = vi.fn((doc: DocumentNode, variables: Record<string, unknown>) => ({
+    toPromise: async () => ({ data: handler(operationName(doc), variables) })
+  }))
+  const mutation = vi.fn((doc: DocumentNode, variables: Record<string, unknown>) => ({
+    toPromise: async () => ({ data: handler(operationName(doc), variables) })
+  }))
+  chaingraphClient.client.query = query as never
+  chaingraphClient.client.mutation = mutation as never
+  return { chaingraphClient, query, mutation }
+}
+
+function rawUtxo(overrides: Partial<ChaingraphUtxo> = {}): ChaingraphUtxo {
+  return {
+    transaction_hash: `\\x${'aa'.repeat(32)}`,
+    output_index: '0',
+    value_satoshis: '5000',
+    locking_bytecode: `\\x${p2pkhBytecode}`,
+    token_category: null,
+    fungible_token_amount: null,
+    nonfungible_token_commitment: null,
+    nonfungible_token_capability: null,
+    ...overrides
+  }
+}
+
+describe('ChaingraphClient helper methods', () => {
+  it('queries P2SH32 UTXOs with a 25-byte prefix and full bytecode, stripping \\x from results', async () => {
+    const calls: Array<{ op: string; vars: Record<string, unknown> }> = []
+    const { chaingraphClient } = mockClient((op, vars) => {
+      calls.push({ op, vars })
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      if (op === 'UtxosFilteredByNode') {
+        return {
+          search_output: [
+            rawUtxo({
+              locking_bytecode: `\\x${p2sh32Bytecode}`,
+              token_category: `\\x${'bb'.repeat(32)}`,
+              fungible_token_amount: '100',
+              nonfungible_token_commitment: '\\x0102',
+              nonfungible_token_capability: 'mutable'
+            })
+          ]
+        }
+      }
+      throw new Error(`unexpected op ${op}`)
+    })
+
+    const utxos = await chaingraphClient.getUtxosForLockingBytecode(p2sh32Bytecode)
+
+    expect(calls[1]).toEqual({
+      op: 'UtxosFilteredByNode',
+      vars: {
+        lockingBytecodeHexes: `{${p2sh32Bytecode.slice(0, 50)}}`,
+        lockingBytecode: `\\x${p2sh32Bytecode}`,
+        node: 'graph-mainnet',
+        limit: 1000,
+        offset: 0
+      }
+    })
+    expect(utxos).toEqual([
+      {
+        transaction_hash: 'aa'.repeat(32),
+        output_index: '0',
+        value_satoshis: '5000',
+        locking_bytecode: p2sh32Bytecode,
+        token_category: 'bb'.repeat(32),
+        fungible_token_amount: '100',
+        nonfungible_token_commitment: '0102',
+        nonfungible_token_capability: 'mutable'
+      }
+    ])
+  })
+
+  it('preserves null token fields on plain BCH UTXOs', async () => {
+    const { chaingraphClient } = mockClient(op => {
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      return { search_output: [rawUtxo()] }
+    })
+
+    const [utxo] = await chaingraphClient.getUtxosForLockingBytecode(p2pkhBytecode)
+
+    expect(utxo.token_category).toBeNull()
+    expect(utxo.nonfungible_token_commitment).toBeNull()
+  })
+
+  it('decodes a CashAddress in getUtxosForAddress and rejects invalid addresses', async () => {
+    const encoded = lockingBytecodeToCashAddress({ bytecode: hexToBin(p2pkhBytecode) })
+    if (typeof encoded === 'string') throw new Error(encoded)
+
+    const { chaingraphClient } = mockClient(op => {
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      return { search_output: [rawUtxo()] }
+    })
+
+    const utxos = await chaingraphClient.getUtxosForAddress(encoded.address)
+    expect(utxos).toHaveLength(1)
+    expect(utxos[0].locking_bytecode).toEqual(p2pkhBytecode)
+
+    await expect(chaingraphClient.getUtxosForAddress('not-a-cashaddress')).rejects.toThrow()
+  })
+
+  it('uses the unfiltered query when filterReplaced is false or when no nodes exist', async () => {
+    const ops: string[] = []
+    const { chaingraphClient } = mockClient(op => {
+      ops.push(op)
+      return { search_output: [] }
+    }, { filterReplaced: false })
+
+    await chaingraphClient.getUtxosForLockingBytecode(p2pkhBytecode)
+    expect(ops).toEqual(['UtxosUnfiltered'])
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const noNodeOps: string[] = []
+      const { chaingraphClient: noNodeClient } = mockClient(op => {
+        noNodeOps.push(op)
+        if (op === 'ChaingraphNodes') return { node: [] }
+        return { search_output: [] }
+      })
+      await noNodeClient.getUtxosForLockingBytecode(p2pkhBytecode)
+      expect(noNodeOps).toEqual(['ChaingraphNodes', 'UtxosUnfiltered'])
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('allows per-call filterReplaced to override client filterReplaced', async () => {
+    const ops: string[] = []
+    const { chaingraphClient } = mockClient(op => {
+      ops.push(op)
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      return { search_output: [] }
+    }, { filterReplaced: false })
+
+    await chaingraphClient.getUtxosForLockingBytecode(p2pkhBytecode, { filterReplaced: true })
+    expect(ops).toEqual(['ChaingraphNodes', 'UtxosFilteredByNode'])
+  })
+
+  it('fetches a raw transaction or returns undefined when absent', async () => {
+    const txid = '11'.repeat(32)
+    const { chaingraphClient } = mockClient((op, vars) => {
+      expect(op).toEqual('RawTransaction')
+      if (vars.txHash === `\\x${txid}`) return { transaction: [{ encoded_hex: '02000000' }] }
+      return { transaction: [] }
+    })
+
+    expect(await chaingraphClient.getRawTransaction(txid)).toEqual('02000000')
+    expect(await chaingraphClient.getRawTransaction('22'.repeat(32))).toBeUndefined()
+  })
+
+  it('broadcasts through the resolved node internalId and strips \\x from transaction_hash', async () => {
+    let sentVars: Record<string, unknown> | undefined
+    const { chaingraphClient } = mockClient((op, vars) => {
+      if (op === 'ChaingraphNodes') {
+        return {
+          node: [
+            { name: 'bchn-mainnet', internal_id: 1 },
+            { name: 'bchn-chipnet', internal_id: 3 }
+          ]
+        }
+      }
+      if (op === 'SendRawTransaction') {
+        sentVars = vars
+        return {
+          send_transaction: {
+            transaction_hash: `\\x${'cc'.repeat(32)}`,
+            validation_error_message: null,
+            validation_success: true,
+            transmission_error_message: null,
+            transmission_success: true
+          }
+        }
+      }
+      throw new Error(`unexpected op ${op}`)
+    }, { network: 'chipnet' })
+
+    const res = await chaingraphClient.sendRawTransaction('02000000')
+
+    expect(sentVars).toEqual({ rawTransactionHex: '02000000', nodeInternalId: 3 })
+    expect(res.send_transaction.transaction_hash).toEqual('cc'.repeat(32))
+  })
+
+  it('reads block height scoped to the resolved node, or unfiltered when no nodes exist', async () => {
+    const { chaingraphClient } = mockClient((op, vars) => {
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      expect(op).toEqual('LatestBlockForNode')
+      expect(vars).toEqual({ node: 'graph-mainnet' })
+      return { block: [{ hash: `\\x${'dd'.repeat(32)}`, height: '912345', timestamp: '1700000000' }] }
+    })
+
+    expect(await chaingraphClient.getBlockHeight()).toEqual(912345)
+
+    const { chaingraphClient: emptyClient } = mockClient(op => {
+      if (op === 'ChaingraphNodes') return { node: [] }
+      expect(op).toEqual('LatestBlock')
+      return { block: [] }
+    })
+
+    expect(await emptyClient.getBlockHeight()).toBeUndefined()
+  })
+})
