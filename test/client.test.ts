@@ -14,6 +14,12 @@ const sampleQuery = graphql(`query SampleNodeQuery {
   }
 }`)
 
+const sampleSubscription = graphql(`subscription SampleNodeSub {
+  node {
+    name
+  }
+}`)
+
 const sampleMutation = graphql(`mutation SampleBroadcast($hex: String!, $id: Int!) {
   send_transaction(request: { encoded_hex: $hex, node_internal_id: $id }) {
     transaction_hash
@@ -176,6 +182,80 @@ describe('ChaingraphClient transport and subscriptions', () => {
     expect(errors[0]).toBeInstanceOf(ChaingraphSubscriptionError)
     expect(errors[1]).toBeInstanceOf(ChaingraphSubscriptionError)
     expect((errors[2] as Error).message).toEqual('callback exploded')
+  })
+
+  it('never retries mutations even when a custom retryIf returns true', async () => {
+    let mutationAttempts = 0
+    const originalFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = String(init?.body ?? '')
+      if (body.includes('ChaingraphNodes')) {
+        return new Response(JSON.stringify({ data: { node: [{ name: 'mainnet', internal_id: 1 }] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      mutationAttempts++
+      throw new TypeError('timeout after broadcast')
+    }))
+
+    try {
+      const client = new ChaingraphClient('https://example.invalid/v1/graphql', {
+        retry: { initialDelayMs: 1, maxDelayMs: 5, retryIf: () => true }
+      })
+      await expect(client.sendRawTransaction('0200')).rejects.toBeInstanceOf(ChaingraphQueryError)
+      expect(mutationAttempts).toEqual(1)
+    } finally {
+      vi.stubGlobal('fetch', originalFetch)
+    }
+  })
+
+  it('normalizes http(s) URLs to ws(s) for the websocket client unless overridden', async () => {
+    const seenUrls: string[] = []
+    class FakeWebSocket {
+      static CONNECTING = 0
+      static OPEN = 1
+      static CLOSING = 2
+      static CLOSED = 3
+      readyState = FakeWebSocket.OPEN
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onclose: ((event: unknown) => void) | null = null
+      constructor(url: string) {
+        seenUrls.push(url)
+        setTimeout(() => this.onopen?.(), 0)
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as { type: string }
+        if (msg.type === 'connection_init') {
+          this.onmessage?.({ data: JSON.stringify({ type: 'connection_ack' }) })
+        }
+      }
+      close(code = 1000, reason = '') {
+        this.readyState = FakeWebSocket.CLOSED
+        this.onclose?.({ code, reason })
+      }
+    }
+
+    for (const [url, wsOptions] of [
+      ['https://example.invalid/v1/graphql', {}],
+      ['http://localhost:8088/v1/graphql', {}],
+      ['https://example.invalid/v1/graphql', { url: 'wss://custom.invalid/ws' }]
+    ] as const) {
+      const client = new ChaingraphClient(url, {
+        wsOptions: { ...wsOptions, webSocketImpl: FakeWebSocket, shouldRetry: () => false }
+      })
+      const sub = client.subscribe(sampleSubscription, {}).subscribe(() => {})
+      await new Promise(resolve => setTimeout(resolve, 10))
+      sub.unsubscribe()
+      await client.close()
+    }
+
+    expect(seenUrls).toEqual([
+      'wss://example.invalid/v1/graphql',
+      'ws://localhost:8088/v1/graphql',
+      'wss://custom.invalid/ws'
+    ])
   })
 
   it('resolves close() cleanly even when no subscription was opened', async () => {

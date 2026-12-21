@@ -37,6 +37,11 @@ function timeoutFetch(timeoutMs?: number) {
   };
 }
 
+// Older WebSocket implementations reject http(s):// URLs, so normalize to ws(s):// by default.
+function toWebSocketUrl(url: string) {
+  return url.replace(/^http(s?):/i, 'ws$1:');
+}
+
 export type ChaingraphNetwork = 'mainnet' | 'chipnet' | 'testnet' | 'regtest';
 
 export interface ChaingraphNode {
@@ -87,13 +92,20 @@ export class ChaingraphClient {
     options: ChaingraphClientOptions = {}
   ) {
     this.options = options;
-    const wsClient = createWSClient({ url: chaingraphUrl, ...options.wsOptions });
+    const wsClient = createWSClient({ url: toWebSocketUrl(chaingraphUrl), ...options.wsOptions });
     this.wsClient = wsClient;
 
     const exchanges = [cacheExchange];
     if (options.retry !== false) {
-      // Order matters: retryExchange has to come before fetchExchange
-      exchanges.push(retryExchange({ ...defaultRetryOptions, ...options.retry }));
+      const retryOptions = options.retry ?? {};
+      const userRetryIf = retryOptions.retryIf ?? defaultRetryOptions.retryIf!;
+      // Order matters: retryExchange has to come before fetchExchange.
+      // Mutations are never retried even when the caller supplies a custom retryIf.
+      exchanges.push(retryExchange({
+        ...defaultRetryOptions,
+        ...retryOptions,
+        retryIf: (error, operation) => operation.kind !== 'mutation' && userRetryIf(error, operation)
+      }));
     }
     exchanges.push(fetchExchange);
     exchanges.push(subscriptionExchange({
@@ -181,14 +193,15 @@ export class ChaingraphClient {
    * unfiltered queries. Throws when the instance indexes several networks and none was picked.
    */
   async resolveNode() {
-    this.resolvedNode ??= this.lookUpNode();
+    const pending = (this.resolvedNode ??= this.lookUpNode());
     try {
-      return await this.resolvedNode;
+      return await pending;
     } catch (error) {
       if (error instanceof ChaingraphNodeResolutionError) throw error;
       // The lookup failed rather than answering, so it is not cached: a temporary outage should
-      // not leave this client unfiltered for the rest of its life.
-      this.resolvedNode = undefined;
+      // not leave this client unfiltered for the rest of its life. Guard against clearing a newer
+      // in-flight lookup started after another concurrent caller already cleared this failure.
+      if (this.resolvedNode === pending) this.resolvedNode = undefined;
       // A configured node name cannot mix chains, so it stands in for the lookup. Without one,
       // the failure is raised rather than quietly degrading to unscoped, unfiltered queries.
       const { nodeName } = this.options;

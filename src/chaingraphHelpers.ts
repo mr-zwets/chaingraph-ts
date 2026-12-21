@@ -9,7 +9,8 @@ import {
   queryUtxosFilteredByNode,
   queryUtxosUnfiltered
 } from "./queries.js";
-import { paginate } from "./paginate.js";
+import { ChaingraphNodeResolutionError } from "./errors.js";
+import { paginateKeyset } from "./paginate.js";
 import { runMutation, runQuery } from "./runQuery.js";
 
 export interface UtxoQueryOptions {
@@ -77,16 +78,26 @@ export async function getUtxosForLockingBytecode(
   const lockingBytecode = hexToBytea(addressLockingBytecode)
   const node = await nodeToFilterBy(this, options)
 
-  const fetchPage = async (limit: number, offset: number) => {
+  const fetchPage = async (
+    limit: number,
+    cursor: { transactionHash: string; outputIndex: string }
+  ) => {
+    const cursorVars = {
+      afterTransactionHash: cursor.transactionHash,
+      afterOutputIndex: cursor.outputIndex
+    }
     if (node) {
-      const variables = { lockingBytecodeHexes, lockingBytecode, node, limit, offset }
+      const variables = { lockingBytecodeHexes, lockingBytecode, node, limit, ...cursorVars }
       return (await runQuery(this.client, queryUtxosFilteredByNode, variables)).search_output
     }
-    const variables = { lockingBytecodeHexes, lockingBytecode, limit, offset }
+    const variables = { lockingBytecodeHexes, lockingBytecode, limit, ...cursorVars }
     return (await runQuery(this.client, queryUtxosUnfiltered, variables)).search_output
   }
-  const outputs: ChaingraphUtxo[] = await paginate(
-    fetchPage, output => `${output.transaction_hash}:${output.output_index}`
+  const outputs: ChaingraphUtxo[] = await paginateKeyset(
+    { transactionHash: '\\x', outputIndex: '-1' },
+    fetchPage,
+    last => ({ transactionHash: last.transaction_hash, outputIndex: last.output_index }),
+    output => `${output.transaction_hash}:${output.output_index}`
   )
 
   return outputs.map(output => ({
@@ -103,9 +114,16 @@ export async function sendRawTransaction(
   rawTransactionHex: string
 ) {
   const node = await this.resolveNode()
+  if (node && node.internalId === undefined) {
+    throw new ChaingraphNodeResolutionError(
+      `Cannot broadcast through node '${node.name}' without its internal_id ` +
+      `(the node lookup failed; refusing to fall back to node 1)`,
+      []
+    )
+  }
   const returnData = await runMutation(this.client, mutationSendRawTransaction, {
     rawTransactionHex,
-    // Instances index node 1 unless they serve several networks, where the node decides which.
+    // Only default to node 1 when the instance exposes no node rows at all.
     nodeInternalId: node?.internalId ?? 1
   })
   const { send_transaction } = returnData

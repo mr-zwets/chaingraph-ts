@@ -18,12 +18,17 @@ export const queryUtxosFilteredByNode = graphql(`query UtxosFilteredByNode(
   $lockingBytecode: bytea
   $node: String!
   $limit: Int
-  $offset: Int
+  $afterTransactionHash: bytea!
+  $afterOutputIndex: bigint!
 ) {
   search_output(
     args: { locking_bytecode_hex: $lockingBytecodeHexes }
     where: {
       locking_bytecode: { _eq: $lockingBytecode }
+      _or: [
+        { transaction_hash: { _gt: $afterTransactionHash } }
+        { transaction_hash: { _eq: $afterTransactionHash }, output_index: { _gt: $afterOutputIndex } }
+      ]
       transaction: { _or: [
         { node_validations: { node: { name: { _eq: $node } } } }
         { block_inclusions: { block: { accepted_by: { node: { name: { _eq: $node } } } } } }
@@ -35,7 +40,6 @@ export const queryUtxosFilteredByNode = graphql(`query UtxosFilteredByNode(
     }
     order_by: [{ transaction_hash: asc }, { output_index: asc }]
     limit: $limit
-    offset: $offset
   ) {
     transaction_hash
     output_index
@@ -53,17 +57,21 @@ export const queryUtxosUnfiltered = graphql(`query UtxosUnfiltered(
   $lockingBytecodeHexes: _text
   $lockingBytecode: bytea
   $limit: Int
-  $offset: Int
+  $afterTransactionHash: bytea!
+  $afterOutputIndex: bigint!
 ) {
   search_output(
     args: { locking_bytecode_hex: $lockingBytecodeHexes }
     where: {
       locking_bytecode: { _eq: $lockingBytecode }
+      _or: [
+        { transaction_hash: { _gt: $afterTransactionHash } }
+        { transaction_hash: { _eq: $afterTransactionHash }, output_index: { _gt: $afterOutputIndex } }
+      ]
       _not: { spent_by: {} }
     }
     order_by: [{ transaction_hash: asc }, { output_index: asc }]
     limit: $limit
-    offset: $offset
   ) {
     transaction_hash
     output_index

@@ -94,4 +94,42 @@ describe('node resolution', () => {
 
     expect(await chaingraphClient.resolveNode()).toBeUndefined()
   })
+
+  it('does not let a stale concurrent failure wipe a newer in-flight lookup', async () => {
+    const chaingraphClient = new ChaingraphClient('https://example.invalid/v1/graphql')
+    let rejectFirst!: (err: Error) => void
+    let resolveSecond!: (value: { data: { node: { name: string; internal_id: number }[] } }) => void
+    let calls = 0
+
+    chaingraphClient.client.query = vi.fn(() => {
+      calls++
+      if (calls === 1) {
+        return {
+          toPromise: () => new Promise((_, reject) => { rejectFirst = reject })
+        }
+      }
+      return {
+        toPromise: () => new Promise(resolve => { resolveSecond = resolve })
+      }
+    }) as never
+
+    const firstA = chaingraphClient.resolveNode()
+    const firstB = chaingraphClient.resolveNode()
+    expect(calls).toEqual(1)
+
+    rejectFirst(new Error('transient outage'))
+    await expect(firstA).rejects.toThrow(/transient outage/)
+
+    // Start a fresh lookup before firstB's rejection handler finishes
+    const second = chaingraphClient.resolveNode()
+    await expect(firstB).rejects.toThrow(/transient outage/)
+
+    // Another caller should join the in-flight second lookup rather than starting a third
+    const third = chaingraphClient.resolveNode()
+    expect(calls).toEqual(2)
+
+    resolveSecond({ data: { node: [{ name: 'graph-mainnet', internal_id: 1 }] } })
+    expect(await second).toEqual({ name: 'graph-mainnet', internalId: 1 })
+    expect(await third).toEqual({ name: 'graph-mainnet', internalId: 1 })
+  })
 })

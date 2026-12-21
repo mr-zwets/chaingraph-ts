@@ -71,7 +71,8 @@ describe('ChaingraphClient helper methods', () => {
         lockingBytecode: `\\x${p2sh32Bytecode}`,
         node: 'graph-mainnet',
         limit: 1000,
-        offset: 0
+        afterTransactionHash: '\\x',
+        afterOutputIndex: '-1'
       }
     })
     expect(utxos).toEqual([
@@ -196,6 +197,54 @@ describe('ChaingraphClient helper methods', () => {
 
     expect(sentVars).toEqual({ rawTransactionHex: '02000000', nodeInternalId: 3 })
     expect(res.send_transaction.transaction_hash).toEqual('cc'.repeat(32))
+  })
+
+  it('refuses to broadcast when a nodeName fallback lacks internalId', async () => {
+    const chaingraphClient = new ChaingraphClient('https://example.invalid/v1/graphql', {
+      nodeName: 'bchn-chipnet'
+    })
+    const query = vi.fn(() => ({
+      toPromise: async () => ({ error: new Error('node table unreachable') })
+    }))
+    const mutation = vi.fn()
+    chaingraphClient.client.query = query as never
+    chaingraphClient.client.mutation = mutation as never
+
+    await expect(chaingraphClient.sendRawTransaction('02000000')).rejects.toThrow(
+      /refusing to fall back to node 1/
+    )
+    expect(mutation).not.toHaveBeenCalled()
+  })
+
+  it('paginates UTXOs using keyset cursors across multiple full pages', async () => {
+    const cursors: Array<{ afterTransactionHash: unknown; afterOutputIndex: unknown }> = []
+    const page1 = Array.from({ length: 1000 }, (_, i) => rawUtxo({
+      transaction_hash: `\\x${i.toString(16).padStart(64, '0')}`,
+      output_index: '0'
+    }))
+    const page2 = [
+      rawUtxo({
+        transaction_hash: `\\x${(999).toString(16).padStart(64, '0')}`,
+        output_index: '1'
+      })
+    ]
+    let pageCalls = 0
+    const { chaingraphClient } = mockClient((op, vars) => {
+      if (op === 'ChaingraphNodes') return { node: [{ name: 'graph-mainnet', internal_id: 1 }] }
+      cursors.push({
+        afterTransactionHash: vars.afterTransactionHash,
+        afterOutputIndex: vars.afterOutputIndex
+      })
+      return { search_output: pageCalls++ === 0 ? page1 : page2 }
+    })
+
+    const utxos = await chaingraphClient.getUtxosForLockingBytecode(p2pkhBytecode)
+
+    expect(utxos).toHaveLength(1001)
+    expect(cursors).toEqual([
+      { afterTransactionHash: '\\x', afterOutputIndex: '-1' },
+      { afterTransactionHash: `\\x${(999).toString(16).padStart(64, '0')}`, afterOutputIndex: '0' }
+    ])
   })
 
   it('reads block height scoped to the resolved node, or unfiltered when no nodes exist', async () => {

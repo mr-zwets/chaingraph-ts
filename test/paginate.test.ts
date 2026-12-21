@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { paginate } from '../src/paginate.js'
+import { paginate, paginateKeyset } from '../src/paginate.js'
 
 const rows = (from: number, count: number) =>
   Array.from({ length: count }, (_, index) => ({ id: `${from + index}` }))
@@ -44,5 +44,62 @@ describe('paginate', () => {
 
     expect(result).toHaveLength(12)
     expect(result.filter(row => row.id === '9')).toHaveLength(1)
+  })
+
+  it('stops and warns if a full page produces no new rows', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const fetchPage = vi.fn(async () => rows(0, 10))
+      const result = await paginate(fetchPage, row => row.id, 10)
+
+      expect(fetchPage).toHaveBeenCalledTimes(2)
+      expect(result).toHaveLength(10)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/no new rows/))
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('warns when a short page lands on a known Hasura row cap', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const fetchPage = vi.fn(async () => rows(0, 1000))
+      const result = await paginate(fetchPage, row => row.id, 2000)
+
+      expect(result).toHaveLength(1000)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/common Chaingraph row cap/))
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})
+
+describe('paginateKeyset', () => {
+  it('advances cursors without skipping rows when an earlier item disappears mid-scan', async () => {
+    let dataset = Array.from({ length: 5 }, (_, i) => ({ id: i + 1 }))
+    const fetchPage = vi.fn(async (limit: number, afterId: number) => {
+      const page = dataset.filter(row => row.id > afterId).slice(0, limit)
+      // Simulate item 1 being spent between page 1 and page 2
+      if (afterId === 0) dataset = dataset.filter(row => row.id !== 1)
+      return page
+    })
+
+    const result = await paginateKeyset(0, fetchPage, row => row.id, row => `${row.id}`, 2)
+
+    expect(result.map(row => row.id)).toEqual([1, 2, 3, 4, 5])
+  })
+
+  it('stops and warns if a full keyset page produces no new rows', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const fetchPage = vi.fn(async () => rows(0, 5))
+      const result = await paginateKeyset('-1', fetchPage, row => row.id, row => row.id, 5)
+
+      expect(fetchPage).toHaveBeenCalledTimes(2)
+      expect(result).toHaveLength(5)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/no new rows/))
+    } finally {
+      warn.mockRestore()
+    }
   })
 })
