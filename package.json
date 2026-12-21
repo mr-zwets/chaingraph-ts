@@ -18,8 +18,8 @@
   "type": "module",
   "scripts": {
     "prepare": "pnpm build",
-    "build": "shx rm -rf dist && tsc && pnpm build:copytypes",
-    "build:copytypes": "shx mkdir -p dist/generated && shx cp src/generated/graphql-env.d.ts dist/generated/",
+    "build": "node --input-type=module -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true })\" && tsc && pnpm build:copytypes",
+    "build:copytypes": "node --input-type=module -e \"import fs from 'node:fs'; fs.mkdirSync('dist/generated', { recursive: true }); fs.copyFileSync('src/generated/graphql-env.d.ts', 'dist/generated/graphql-env.d.ts')\"",
     "test": "vitest",
     "lint": "eslint .",
     "check": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json && eslint .",
@@ -38,11 +38,10 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^24.13.4",
+    "@types/node": "^24.19.5",
     "eslint": "^10.17.0",
     "globals": "^17.15.0",
-    "graphql": "^16.14.2",
-    "shx": "^0.4.0",
+    "graphql": "^16.15.0",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.76.0",
     "vitest": "^5.1.2"
