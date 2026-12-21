@@ -1,103 +1,37 @@
 # Chaingraph-ts
 
-Chaingraph-ts is a TypeScript library that simplifies using [Chaingraph](https://chaingraph.cash/) by providing type-safe GraphQL interactions and helper functions.
+Chaingraph-ts is a TypeScript library that simplifies using [Chaingraph](https://chaingraph.cash/) by providing type-safe GraphQL queries, production-safe defaults, and helper functions.
+
+> **Do you need Chaingraph?** Reach for Chaingraph when you need **token-wide holder/NFT lookups, authchain/BCMR resolution, `spent_by` graph traversal, or protocol-wide history**. If you only need a user's UTXOs, balances, contract `listunspent`, or tx broadcasting, start with **Fulcrum (Electrum)**, **Blockbook**, or **BCHD** instead — see [When to use Chaingraph](./docs/when-to-use-chaingraph.md).
 
 ## Features
 
-Type-Safe Interactions: Fully typed `graphql` function through `gql-tada` for custom GraphQL operations.
-
-Prebuilt Helper Functions: Includes ready-to-use functions for common tasks, such as:
-- `getRawTransaction`: Retrieve raw transaction hex by transaction ID.
-- `sendRawTransaction`: Broadcast a raw transaction to the network.
-- `getUtxosForAddress`: Fetch UTXOs for a given address.
-- `getBlockHeight`: Read the tip height of the indexed node.
-
-Correct by Default: UTXO queries use Chaingraph's indexed `search_output`, exclude replaced and orphaned transactions, and are scoped to a single indexed node, so results do not mix networks. See [docs/querying-chaingraph.md](./docs/querying-chaingraph.md).
-
-No Setup Required: Start quickly without the need to configure the generated types and the GraphQL client configuration manually.
-
-## Details
-
-Chaingraph-ts is built on top of:
-
-- [Urql](https://commerce.nearform.com/open-source/urql/docs/): A lightweight GraphQL client for handling queries and subscriptions.
-- [gql-tada](https://gql-tada.0no.co/): Ensures type-safe GraphQL operations using your schema.
-
-By wrapping these tools with Chaingraph's schema, Chaingraph-ts delivers end-to-end type safety and an easy-to-use API, making it the ideal starting point for Chaingraph integrations.
-
-The library is meant as an easy starting point, there's a straight path to moving to `Urql` with `gql-tada` directly when users want to do the setup and configuration.
-
-To test GraphQL queries and explore the schema interactively, visit [try.chaingraph.cash](https://try.chaingraph.cash/). This tool provides an easy way to experiment with queries and understand Chaingraph's capabilities.
+- **Type-Safe GraphQL (`graphql` via `gql.tada`):** Write custom Chaingraph queries with full schema autocomplete and inferred result/variable types — no manual schema generation or Urql setup required.
+- **Correct by Default:** Single-node scoping (so multi-network instances never silently mix chains), `\x` `bytea` helpers (`hexToBytea` / `byteaToHex`), `paginate()` with Hasura row-cap guards, request timeouts (`timeoutMs`), and network retries that never retry mutations.
+- **Convenience Helpers:** `getUtxosForAddress` and `getUtxosForLockingBytecode` (P2SH32-safe via `search_output`, double-spend filtered, keyset-paged), `getRawTransaction`, `sendRawTransaction`, and `getBlockHeight` for when you already have a Chaingraph client.
 
 ## Documentation
 
-- [Querying Chaingraph](./docs/querying-chaingraph.md): the `bytea` hex convention, scoping queries to a node, double spends, `search_output`, and pagination.
-- [When to use Chaingraph](./docs/when-to-use-chaingraph.md): which questions need an indexer and which an Electrum server already answers.
-- [Migrating to v0.3.0](./docs/migration-v0.3.0.md): breaking changes in this release.
+- [When to use Chaingraph](./docs/when-to-use-chaingraph.md): choosing between Chaingraph, Fulcrum (Electrum), Blockbook, and BCHD.
+- [Querying Chaingraph](./docs/querying-chaingraph.md): the `bytea` hex convention, scoping queries to a node, double spends, `search_output`, block ordering, pagination, and subscription limitations.
+- [Migrating to v0.3.0](./docs/migration-v0.3.0.md): breaking changes introduced in `v0.3.0`.
 
 ## Install
 
-Install Chaingraph-ts from NPM with:
-
 ```bash
-pnpm install chaingraph-ts
+pnpm add chaingraph-ts
 ```
 
-## Example Usage
+## Example: Typed GraphQL Query (AuthHead Resolution)
 
-Here’s an example of how to use Chaingraph-ts to fetch a raw transaction using the helperFunction:
-
-```ts
-import { ChaingraphClient } from "chaingraph-ts"
-
-// 1. Define your Chaingraph GraphQL URL
-const chaingraphUrl = "https://gql.chaingraph.pat.mn/v1/graphql"
-
-// 2. Create a new Chaingraph client
-const chaingraphClient = new ChaingraphClient(chaingraphUrl)
-
-// 3. Query a raw transaction by its ID
-const transactionId = "4db095f34d632a4daf942142c291f1f2abb5ba2e1ccac919d85bdc2f671fb251"
-const rawTransaction = await chaingraphClient.getRawTransaction(transactionId)
-
-// 4. Output the raw transaction hex, or undefined if the instance has never seen it
-console.log(rawTransaction);
-```
-
-## Client Options
+Chaingraph shines at graph queries that address-indexed servers cannot answer — such as resolving a token's current AuthHead transaction along its authchain:
 
 ```ts
-const chaingraphClient = new ChaingraphClient(chaingraphUrl, {
-  network: "mainnet",       // required on instances indexing several networks
-  nodeName: "graph-mainnet",// alternative to network, when names do not contain it
-  filterReplaced: true,     // exclude replaced and orphaned transactions, the default
-  headers: { authorization: "..." },
-  timeoutMs: 20_000,        // urql has no timeout of its own
-  retry: false,             // network errors get one retry by default (mutations never do)
-})
-```
+import { ChaingraphClient, graphql, hexToBytea, byteaToHex } from "chaingraph-ts";
 
-Instances that index several networks throw `ChaingraphNodeResolutionError` until `network` or
-`nodeName` picks one, so results are never a silent mix of chains.
+const chaingraphUrl = "https://gql.chaingraph.pat.mn/v1/graphql";
+const chaingraphClient = new ChaingraphClient(chaingraphUrl);
 
-`headers` applies to queries and mutations only. Subscriptions go over the websocket, which
-authenticates through `wsOptions: { connectionParams: { ... } }`.
-
-## Custom Query Example
-
-This example demonstrates how to use a custom query with the `graphql` function.
-The query fetches the AuthHead transaction hash of a token from the blockchain, which is useful for managing token metadata authority.
-
-```ts
-import { ChaingraphClient, graphql, hexToBytea, byteaToHex } from "chaingraph-ts"
-
-// 1. Define your Chaingraph GraphQL URL
-const chaingraphUrl = "https://gql.chaingraph.pat.mn/v1/graphql"
-
-// 2. Create a new Chaingraph client
-const chaingraphClient = new ChaingraphClient(chaingraphUrl)
-
-// 3. Write your custom query with 'graphql()'
 const queryReqAuthHead = graphql(`query authHeadTransactionId(
   $tokenId: bytea!
 ){
@@ -114,42 +48,69 @@ const queryReqAuthHead = graphql(`query authHeadTransactionId(
   }
 }`);
 
-// 4. Create the query variables, hexToBytea adds the prefix the 'bytea' type needs
+// hexToBytea adds the '\x' prefix Postgres bytea variables expect
 const tokenId = "8473d94f604de351cdee3030f6c354d36b257861ad8e95bbc0a06fbab2a2f9cf";
-const variables = {
-  tokenId: hexToBytea(tokenId)
-}
+const result = await chaingraphClient.query(queryReqAuthHead, {
+  tokenId: hexToBytea(tokenId),
+});
 
-// 5. Use your custom query through the 'chaingraphClient'
-const resultQueryAuthHead = await chaingraphClient.query(queryReqAuthHead, variables)
-
-// 6. Check and output the result (urql reports failures on .error rather than rejecting)
-if (resultQueryAuthHead.error) {
-  throw resultQueryAuthHead.error;
+// urql reports failures on .error rather than rejecting
+if (result.error) {
+  throw result.error;
 }
-if (!resultQueryAuthHead.data) {
-  throw new Error("No data returned from Chaingraph query");
-}
-const authHeadTxId = resultQueryAuthHead.data.transaction?.[0].authchains?.[0].authhead?.hash
+const authHeadTxId = result.data?.transaction?.[0]?.authchains?.[0]?.authhead?.hash;
 if (!authHeadTxId) {
   throw new Error("No authhead found for this token");
 }
-// results carry the '\x' prefix, byteaToHex strips it again
+
+// results carry the '\x' prefix; byteaToHex strips it again
 console.log("Auth Head Transaction Hash:", byteaToHex(authHeadTxId));
 ```
 
-## Custom Subscription Example
+## Client Options
+
+```ts
+const chaingraphClient = new ChaingraphClient(chaingraphUrl, {
+  network: "mainnet",        // required on instances indexing several networks
+  nodeName: "graph-mainnet", // alternative to network, when names do not contain it
+  filterReplaced: true,      // exclude replaced and orphaned transactions (default)
+  headers: { authorization: "..." },
+  timeoutMs: 20_000,         // urql has no timeout of its own
+  retry: false,              // network errors get one retry by default (mutations never do)
+});
+```
+
+Instances that index several networks throw `ChaingraphNodeResolutionError` until `network` or `nodeName` picks one, so results are never a silent mix of chains.
+
+`headers` applies to queries and mutations only. Subscriptions go over WebSocket and authenticate through `wsOptions: { connectionParams: { ... } }`.
+
+## Convenience Helpers
+
+If you already depend on Chaingraph, built-in helpers handle node scoping, `\x` hex conversion, double-spend filtering, P2SH32 `search_output` prefixing, and keyset pagination:
+
+```ts
+import { ChaingraphClient } from "chaingraph-ts";
+
+const chaingraphClient = new ChaingraphClient("https://gql.chaingraph.pat.mn/v1/graphql");
+
+const height = await chaingraphClient.getBlockHeight();
+const rawTx = await chaingraphClient.getRawTransaction(
+  "4db095f34d632a4daf942142c291f1f2abb5ba2e1ccac919d85bdc2f671fb251"
+);
+const utxos = await chaingraphClient.getUtxosForAddress("bitcoincash:...");
+```
+
+*(For apps that only need these lookups, an Electrum/Fulcrum server is usually faster and cheaper than running Chaingraph.)*
+
+## Subscriptions
+
+> For known addresses, contracts, or plain block tips, Fulcrum's `scripthash.subscribe` / `headers.subscribe` is lighter. Use Chaingraph subscriptions when you need a cross-address or token-wide `where` filter (and keep the subscribed query small).
 
 ```ts
 import { ChaingraphClient, graphql } from "chaingraph-ts";
 
-// 1. Define your Chaingraph GraphQL URL
-const chaingraphUrl = "https://gql.chaingraph.pat.mn/v1/graphql";
+const chaingraphClient = new ChaingraphClient("https://gql.chaingraph.pat.mn/v1/graphql");
 
-// 2. Create a new Chaingraph client
-const chaingraphClient = new ChaingraphClient(chaingraphUrl);
-
-// 3. Define your subscription query using `graphql()`
 const newBlockSubscription = graphql(`subscription MonitorNewBlocks {
   block(order_by: { height: desc }, limit: 1) {
     height
@@ -157,52 +118,40 @@ const newBlockSubscription = graphql(`subscription MonitorNewBlocks {
   }
 }`);
 
-
-// 4. Subscribe to new blocks
-const newBlockSubscription$ = chaingraphClient.subscribeWithCallback(
+let blockHeight = 0;
+const subscription = chaingraphClient.subscribeWithCallback(
   newBlockSubscription,
   {},
   async data => {
     const { height, timestamp } = data.block[0];
-    await handleNewBlock(Number(height), timestamp);
+    if (Number(height) <= blockHeight) return;
+    blockHeight = Number(height);
+    console.log(`New block ${blockHeight} at ${timestamp}`);
   },
   error => console.error("New block subscription error:", error)
 );
 
-// 5. Handle new block events
-let blockHeight = 0
-async function handleNewBlock(newBlockHeight: number, timestamp: string) {
-  if (newBlockHeight <= blockHeight) return; // Ignore duplicate or older blocks
-
-  console.log(`Processing new block at height ${newBlockHeight}, timestamp: ${timestamp}`);
-  blockHeight = newBlockHeight;
-
-  // Add custom logic here (e.g., fetch transactions or notify users)
-}
-
-// 6. Unsubscribe and close the websocket when the program is done
-// newBlockSubscription$.unsubscribe();
+// Unsubscribe and close the websocket when done
+// subscription.unsubscribe();
 // await chaingraphClient.close();
 ```
 
-`subscribeWithCallback` sends subscription errors and anything the callback throws to the error
-handler (note that slow async callbacks are not queued behind earlier ticks). `subscribe` still
-returns the urql result source if you would rather handle the stream yourself. See
-[docs/querying-chaingraph.md](./docs/querying-chaingraph.md#subscriptions-re-run-their-query)
-for Hasura subscription costs, limitations, and lighter alternatives.
+`subscribeWithCallback` routes subscription errors and callback throws to `onError` (note that slow async callbacks are not queued behind earlier ticks). `subscribe` returns the raw urql result source if you prefer to handle the stream yourself. See [docs/querying-chaingraph.md](./docs/querying-chaingraph.md#subscriptions-re-run-their-query) for Hasura polling costs, limitations, and lighter alternatives (HTTP polling or Fulcrum push).
 
-## Build the library
+## Details
 
-To build the library locally, use:
+Chaingraph-ts is built on top of:
 
-```bash
-pnpm run build
-```
+- [Urql](https://commerce.nearform.com/open-source/urql/docs/): A lightweight GraphQL client for handling queries and subscriptions.
+- [gql.tada](https://gql-tada.0no.co/): End-to-end TypeScript inference directly from Chaingraph's GraphQL schema.
 
-## Run the tests
+There is a straight path to moving to `Urql` + `gql.tada` directly if you ever want custom schema extensions or exchanges. To explore Chaingraph's schema interactively, visit [try.chaingraph.cash](https://try.chaingraph.cash/).
+
+## Build & Test
 
 ```bash
-pnpm run test:unit         # offline
-pnpm run test:integration  # hits live Chaingraph instances
+pnpm run build             # compile TypeScript and copy schema types
+pnpm run test:unit         # offline unit tests
+pnpm run test:integration  # live Chaingraph instance tests
 pnpm run check             # typecheck and lint
 ```
