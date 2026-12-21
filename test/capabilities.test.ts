@@ -66,13 +66,15 @@ describe('getCapabilities', () => {
     expect(query).not.toHaveBeenCalled()
   })
 
-  it('falls back to false on transient introspection failure and retries next call', async () => {
+  it('warns once on concurrent transient introspection failures and retries next call', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     let calls = 0
     try {
       const { chaingraphClient } = makeClient(() => {
         calls++
-        if (calls === 1) return { error: new Error('introspection blocked') }
+        if (calls === 1) {
+          return { error: new CombinedError({ networkError: new Error('network hiccup') }) }
+        }
         return {
           data: {
             queryRoot: { fields: [{ name: 'unspent_output' }] },
@@ -81,10 +83,12 @@ describe('getCapabilities', () => {
         }
       })
 
-      expect(await chaingraphClient.getCapabilities()).toEqual({
-        unspentOutput: false,
-        nodeBlockHeight: false
-      })
+      const [a, b] = await Promise.all([
+        chaingraphClient.getCapabilities(),
+        chaingraphClient.getCapabilities()
+      ])
+      expect(a).toEqual({ unspentOutput: false, nodeBlockHeight: false })
+      expect(b).toEqual({ unspentOutput: false, nodeBlockHeight: false })
       expect(warn).toHaveBeenCalledTimes(1)
 
       expect(await chaingraphClient.getCapabilities()).toEqual({
@@ -95,6 +99,45 @@ describe('getCapabilities', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+
+  it('caches false without retrying when introspection fails with a deterministic GraphQL error', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let calls = 0
+    try {
+      const { chaingraphClient } = makeClient(() => {
+        calls++
+        return {
+          error: new CombinedError({
+            graphQLErrors: [new Error('introspection is disabled')]
+          })
+        }
+      })
+
+      expect(await chaingraphClient.getCapabilities()).toEqual({
+        unspentOutput: false,
+        nodeBlockHeight: false
+      })
+      expect(await chaingraphClient.getCapabilities()).toEqual({
+        unspentOutput: false,
+        nodeBlockHeight: false
+      })
+      expect(calls).toEqual(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('handles null queryRoot and nodeBlock introspection results cleanly', async () => {
+    const { chaingraphClient } = makeClient(() => ({
+      data: { queryRoot: null, nodeBlock: null }
+    }))
+
+    expect(await chaingraphClient.getCapabilities()).toEqual({
+      unspentOutput: false,
+      nodeBlockHeight: false
+    })
   })
 
   it('uses node_block.block_height for getLatestBlock and downgrades on missing-field error', async () => {
@@ -115,7 +158,9 @@ describe('getCapabilities', () => {
         if (failFast) {
           return {
             error: new CombinedError({
-              graphQLErrors: [new Error("field 'block_height' not found in type: 'node_block'")]
+              graphQLErrors: [
+                new Error("field 'block_height' not found in type: 'node_block_order_by'")
+              ]
             })
           }
         }
@@ -213,6 +258,63 @@ describe('getCapabilities', () => {
     ops.length = 0
     await chaingraphClient.getUtxosForTokenCategory(tokenCategory)
     expect(ops).toEqual(['TokenUtxosFilteredByNode'])
+  })
+
+  it('downgrades an explicitly configured capability override without clobbering the other flag', async () => {
+    const ops: string[] = []
+    const { chaingraphClient } = makeClient(op => {
+      ops.push(op)
+      if (op === 'ChaingraphNodes') return { data: { node: [{ name: 'graph-mainnet', internal_id: 1 }] } }
+      if (op === 'TokenUtxosFromUnspentOutput') {
+        return {
+          error: new CombinedError({
+            graphQLErrors: [new Error("field 'unspent_output' not found in type: 'query_root'")]
+          })
+        }
+      }
+      if (op === 'TokenUtxosFilteredByNode') {
+        return { data: { output: [rawTokenUtxo(5)] } }
+      }
+      throw new Error(`unexpected op ${op}`)
+    }, { capabilities: { unspentOutput: true, nodeBlockHeight: true } })
+
+    const utxos = await chaingraphClient.getUtxosForTokenCategory(tokenCategory)
+    expect(utxos).toHaveLength(1)
+    // unspentOutput is now downgraded despite the explicit override, while nodeBlockHeight stays true
+    expect(await chaingraphClient.getCapabilities()).toEqual({
+      unspentOutput: false,
+      nodeBlockHeight: true
+    })
+
+    ops.length = 0
+    await chaingraphClient.getUtxosForTokenCategory(tokenCategory)
+    expect(ops).toEqual(['TokenUtxosFilteredByNode'])
+  })
+
+  it('paginates getUtxosForTokenCategory with keyset cursors across multiple pages', async () => {
+    const cursors: Array<{ afterTransactionHash: unknown; afterOutputIndex: unknown }> = []
+    const page1 = Array.from({ length: 1000 }, (_, i) => rawTokenUtxo(i + 1))
+    const page2 = [rawTokenUtxo(1001)]
+    let pageCalls = 0
+
+    const { chaingraphClient } = makeClient((op, vars) => {
+      if (op === 'ChaingraphNodes') return { data: { node: [{ name: 'graph-mainnet', internal_id: 1 }] } }
+      if (op === 'TokenUtxosFilteredByNode') {
+        cursors.push({
+          afterTransactionHash: vars.afterTransactionHash,
+          afterOutputIndex: vars.afterOutputIndex
+        })
+        return { data: { output: pageCalls++ === 0 ? page1 : page2 } }
+      }
+      throw new Error(`unexpected op ${op}`)
+    }, { capabilities: { unspentOutput: false, nodeBlockHeight: false } })
+
+    const utxos = await chaingraphClient.getUtxosForTokenCategory(tokenCategory)
+    expect(utxos).toHaveLength(1001)
+    expect(cursors).toEqual([
+      { afterTransactionHash: '\\x', afterOutputIndex: '-1' },
+      { afterTransactionHash: `\\x${(1000).toString(16).padStart(64, '0')}`, afterOutputIndex: '0' }
+    ])
   })
 
   it('uses TokenUtxosUnfiltered when filterReplaced is false', async () => {

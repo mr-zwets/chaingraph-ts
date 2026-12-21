@@ -39,8 +39,11 @@ export async function introspectCapabilities(client: Client): Promise<Chaingraph
   };
 }
 
-/** Matches Hasura's GraphQL validation error when a backend behind the endpoint lacks a fork field. */
+/** Matches Hasura / GraphQL validation errors when a backend behind the endpoint lacks a fork field. */
 export function isMissingFieldError(error: unknown, fieldName: string) {
   if (!(error instanceof Error)) return false;
-  return error.message.includes(fieldName) && /not found|no such|unexpected/i.test(error.message);
+  return (
+    error.message.includes(fieldName) &&
+    /not found|no such|unexpected|cannot query field|not defined/i.test(error.message)
+  );
 }

@@ -4,7 +4,8 @@ import { byteaToHex, hexesToTextArray, hexToBytea, lockingBytecodePrefix } from 
 import {
   isMissingFieldError,
   NODE_BLOCK_HEIGHT_FIELD,
-  UNSPENT_OUTPUT_FIELD
+  UNSPENT_OUTPUT_FIELD,
+  type ChaingraphCapabilities
 } from "./capabilities.js";
 import {
   mutationSendRawTransaction,
@@ -130,7 +131,8 @@ export async function getUtxosForLockingBytecode(
 export async function getUtxosForTokenCategory(
   this: ChaingraphClient,
   tokenCategoryHex: string,
-  options?: UtxoQueryOptions
+  options?: UtxoQueryOptions,
+  onMissingCapability?: (flag: keyof ChaingraphCapabilities) => void
 ) {
   const tokenCategory = hexToBytea(tokenCategoryHex)
   const node = await nodeToFilterBy(this, options)
@@ -173,7 +175,7 @@ export async function getUtxosForTokenCategory(
         outputs = await pageTokenUtxos(true)
       } catch (error) {
         if (!isMissingFieldError(error, UNSPENT_OUTPUT_FIELD)) throw error
-        this.downgradeCapability('unspentOutput')
+        onMissingCapability?.('unspentOutput')
         outputs = await pageTokenUtxos(false)
       }
     } else {
@@ -231,7 +233,8 @@ function toChaingraphBlock(
 }
 
 export async function getLatestBlock(
-  this: ChaingraphClient
+  this: ChaingraphClient,
+  onMissingCapability?: (flag: keyof ChaingraphCapabilities) => void
 ): Promise<ChaingraphBlock | undefined> {
   const node = await this.resolveNode()
   if (!node) {
@@ -247,7 +250,7 @@ export async function getLatestBlock(
       return toChaingraphBlock(rawBlock)
     } catch (error) {
       if (!isMissingFieldError(error, NODE_BLOCK_HEIGHT_FIELD)) throw error
-      this.downgradeCapability('nodeBlockHeight')
+      onMissingCapability?.('nodeBlockHeight')
     }
   }
 

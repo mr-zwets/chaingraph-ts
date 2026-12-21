@@ -300,4 +300,57 @@ describe('ChaingraphClient transport and subscriptions', () => {
     expect(calls).toEqual(3)
     expect(after).toEqual({ node: [{ name: 'call-3' }] })
   })
+
+  it('cleans up failed in-flight runQuery entries, bypasses dedup for context, and distinguishes Dates', async () => {
+    const client = new ChaingraphClient('https://example.invalid/v1/graphql')
+    let calls = 0
+    let resolveFail!: (value: { error: CombinedError }) => void
+
+    client.client.query = vi.fn((_doc: unknown, vars: Record<string, unknown>) => {
+      calls++
+      if (calls === 1) {
+        return { toPromise: () => new Promise(resolve => { resolveFail = resolve }) }
+      }
+      return {
+        toPromise: async () => ({ data: { node: [{ name: `call-${calls}-${String(vars.when ?? '')}` }] } })
+      }
+    }) as never
+
+    // Two concurrent failing calls share 1 request, both reject, and the next call retries fresh
+    const f1 = client.runQuery(sampleQuery, {} as Record<string, unknown>).catch(e => e)
+    const f2 = client.runQuery(sampleQuery, {} as Record<string, unknown>).catch(e => e)
+    resolveFail({ error: new CombinedError({ networkError: new Error('boom') }) })
+    expect(await f1).toBeInstanceOf(ChaingraphQueryError)
+    expect(await f2).toBeInstanceOf(ChaingraphQueryError)
+    expect(calls).toEqual(1)
+
+    // Subsequent call after failure runs fresh
+    expect(await client.runQuery(sampleQuery, {} as Record<string, unknown>)).toEqual({
+      node: [{ name: 'call-2-' }]
+    })
+
+    // Different Date instances must not collide into the same dedup key
+    const [d1, d2] = await Promise.all([
+      client.runQuery(sampleQuery, { when: new Date('2026-01-01T00:00:00Z') } as Record<string, unknown>),
+      client.runQuery(sampleQuery, { when: new Date('2026-01-02T00:00:00Z') } as Record<string, unknown>)
+    ])
+    expect(d1).not.toEqual(d2)
+
+    // Per-call context bypasses deduplication
+    const beforeContextCalls = calls
+    await Promise.all([
+      client.runQuery(sampleQuery, {} as Record<string, unknown>, {
+        context: { requestPolicy: 'network-only' }
+      }),
+      client.runQuery(sampleQuery, {} as Record<string, unknown>, {
+        context: { requestPolicy: 'network-only' }
+      })
+    ])
+    expect(calls - beforeContextCalls).toEqual(2)
+
+    // Circular variables never throw synchronously; fall back cleanly to async query execution
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    await expect(client.runQuery(sampleQuery, circular)).resolves.toBeDefined()
+  })
 })

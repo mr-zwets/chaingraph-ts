@@ -4,7 +4,8 @@ import {
   type Client,
   type DocumentInput,
   type OperationContext,
-  type TypedDocumentNode
+  type TypedDocumentNode,
+  type VariablesInput
 } from '@urql/core';
 import type { DocumentNode } from 'graphql';
 import { ChaingraphQueryError } from './errors.js';
@@ -29,23 +30,43 @@ export function operationName(document: DocumentNode) {
   return 'anonymous';
 }
 
-function canonicalize(value: unknown): unknown {
+function canonicalize(value: unknown, seen: WeakSet<object>): unknown {
   if (typeof value === 'bigint') return { __bigint: value.toString() };
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value !== null && typeof value === 'object') {
+  if (value === null || typeof value !== 'object') return value;
+
+  if (seen.has(value)) throw new TypeError('circular variable reference');
+  seen.add(value);
+  try {
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      return canonicalize((value as { toJSON: () => unknown }).toJSON(), seen);
+    }
+    if (ArrayBuffer.isView(value)) {
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      return { __bytes: Array.from(bytes) };
+    }
+    if (Array.isArray(value)) return value.map(item => canonicalize(item, seen));
+
     const sorted: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) sorted[key] = canonicalize(entry);
+      if (entry !== undefined) sorted[key] = canonicalize(entry, seen);
     }
     return sorted;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
-export function queryDedupKey(document: DocumentInput<unknown, AnyVariables>, variables: unknown) {
-  const source = typeof document === 'string' ? document : stringifyDocument(document);
-  return `${source}\0${JSON.stringify(canonicalize(variables))}`;
+export function queryDedupKey(
+  document: DocumentInput<unknown, AnyVariables>,
+  variables: unknown
+): string | undefined {
+  try {
+    const source = stringifyDocument(document);
+    return `${source}\0${JSON.stringify(canonicalize(variables, new WeakSet()))}`;
+  } catch {
+    return undefined;
+  }
 }
 
 // Urql reports failures on the result instead of rejecting, so reading only 'data' turns a
@@ -53,7 +74,7 @@ export function queryDedupKey(document: DocumentInput<unknown, AnyVariables>, va
 export async function runQuery<Data, Variables extends AnyVariables>(
   client: Client,
   document: DocumentInput<Data, Variables>,
-  variables: Variables,
+  variables: VariablesInput<Variables>,
   context?: Partial<OperationContext>
 ) {
   const result = await client.query(document, variables, context).toPromise();
@@ -68,17 +89,20 @@ export async function runQuery<Data, Variables extends AnyVariables>(
  * Runs a GraphQL query with in-flight deduplication: concurrent identical calls share one HTTP
  * request, and the entry is removed as soon as it settles (never caching results or errors).
  */
-export function runDedupedQuery<Data, Variables extends AnyVariables>(
+export async function runDedupedQuery<Data, Variables extends AnyVariables>(
   inFlight: Map<string, Promise<unknown>>,
   client: Client,
   document: DocumentInput<Data, Variables>,
-  variables: Variables,
+  variables: VariablesInput<Variables>,
   options?: RunQueryOptions
 ): Promise<Data> {
   if (options?.fresh || options?.context !== undefined) {
     return runQuery(client, document, variables, options?.context);
   }
   const key = queryDedupKey(document, variables);
+  if (key === undefined) {
+    return runQuery(client, document, variables);
+  }
   const existing = inFlight.get(key);
   if (existing) return existing as Promise<Data>;
 
@@ -92,7 +116,7 @@ export function runDedupedQuery<Data, Variables extends AnyVariables>(
 export async function runMutation<Data, Variables extends AnyVariables>(
   client: Client,
   document: TypedDocumentNode<Data, Variables>,
-  variables: Variables
+  variables: VariablesInput<Variables>
 ) {
   const result = await client.mutation(document, variables).toPromise();
   if (result.error) throw new ChaingraphQueryError(operationName(document), result.error);

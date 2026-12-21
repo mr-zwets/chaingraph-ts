@@ -1,5 +1,6 @@
 import {
   Client,
+  CombinedError,
   cacheExchange,
   fetchExchange,
   subscriptionExchange,
@@ -7,7 +8,8 @@ import {
   type DocumentInput,
   type OperationContext,
   type OperationResult,
-  type OperationResultSource
+  type OperationResultSource,
+  type VariablesInput
 } from '@urql/core';
 import { retryExchange, type RetryExchangeOptions } from '@urql/exchange-retry';
 import {
@@ -25,7 +27,11 @@ import {
   type UtxoQueryOptions
 } from './chaingraphHelpers.js';
 import { introspectCapabilities, type ChaingraphCapabilities } from './capabilities.js';
-import { ChaingraphNodeResolutionError, ChaingraphSubscriptionError } from './errors.js';
+import {
+  ChaingraphNodeResolutionError,
+  ChaingraphQueryError,
+  ChaingraphSubscriptionError
+} from './errors.js';
 import { queryChaingraphNodes } from './queries.js';
 import { documentName, runDedupedQuery, runQuery, type RunQueryOptions } from './runQuery.js';
 
@@ -91,6 +97,7 @@ export class ChaingraphClient {
   private wsClient: WSClient;
   private resolvedNode?: Promise<ChaingraphNode | undefined>;
   private detectedCapabilities?: Promise<ChaingraphCapabilities>;
+  private readonly downgradedCapabilities = new Set<keyof ChaingraphCapabilities>();
   private readonly inFlightQueries = new Map<string, Promise<unknown>>();
 
   constructor(
@@ -162,7 +169,7 @@ export class ChaingraphClient {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   runQuery<Data = any, Variables extends AnyVariables = AnyVariables>(
     query: DocumentInput<Data, Variables>,
-    variables: Variables,
+    variables: VariablesInput<Variables>,
     options?: RunQueryOptions
   ): Promise<Data> {
     return runDedupedQuery(this.inFlightQueries, this.client, query, variables, options);
@@ -276,52 +283,56 @@ export class ChaingraphClient {
 
   /**
    * Detects optional schema fast paths (`unspent_output`, `node_block.block_height`) via a single
-   * cached GraphQL introspection query. Any flags set in `options.capabilities` take precedence;
-   * if both flags are configured explicitly, no introspection query is sent.
+   * cached GraphQL introspection query. Flags set in `options.capabilities` skip introspection for
+   * those flags unless later downgraded by a backend missing-field error; if both flags are known
+   * upfront, no introspection query is sent.
    *
-   * On a transient introspection error, warns once, clears the cache so the next call retries,
-   * and returns `false` for unconfigured flags so callers fall back safely to stock queries.
+   * On a transient transport error, warns once and clears the cache so the next call retries. On a
+   * deterministic GraphQL error (such as introspection disabled), warns once and caches `false`.
    */
   async getCapabilities(): Promise<ChaingraphCapabilities> {
     const overrides = this.options.capabilities;
-    if (overrides?.unspentOutput !== undefined && overrides?.nodeBlockHeight !== undefined) {
-      return {
-        unspentOutput: overrides.unspentOutput,
-        nodeBlockHeight: overrides.nodeBlockHeight
-      };
+    const resolveFlag = (flag: keyof ChaingraphCapabilities, fallback?: boolean) => {
+      if (this.downgradedCapabilities.has(flag)) return false;
+      return overrides?.[flag] ?? fallback;
+    };
+
+    const staticUnspent = resolveFlag('unspentOutput');
+    const staticNodeBlock = resolveFlag('nodeBlockHeight');
+    if (staticUnspent !== undefined && staticNodeBlock !== undefined) {
+      return { unspentOutput: staticUnspent, nodeBlockHeight: staticNodeBlock };
     }
 
-    const pending = (this.detectedCapabilities ??= introspectCapabilities(this.client));
-    try {
-      const detected = await pending;
-      return {
-        unspentOutput: overrides?.unspentOutput ?? detected.unspentOutput,
-        nodeBlockHeight: overrides?.nodeBlockHeight ?? detected.nodeBlockHeight
-      };
-    } catch (error) {
-      if (this.detectedCapabilities === pending) this.detectedCapabilities = undefined;
-      const reason = error instanceof Error ? error.message : String(error);
-      console.warn(
-        `chaingraph-ts: capability introspection failed (${reason}); falling back to stock queries`
-      );
-      return {
-        unspentOutput: overrides?.unspentOutput ?? false,
-        nodeBlockHeight: overrides?.nodeBlockHeight ?? false
-      };
+    if (!this.detectedCapabilities) {
+      const pending = introspectCapabilities(this.client).catch((error: unknown) => {
+        const isDeterministicGraphqlError =
+          error instanceof ChaingraphQueryError &&
+          error.cause instanceof CombinedError &&
+          error.cause.graphQLErrors.length > 0 &&
+          !error.cause.networkError;
+        // Transient network errors clear the cache so a later call retries; deterministic GraphQL
+        // errors (e.g. introspection disabled) stay cached as false to avoid hammering every call.
+        if (!isDeterministicGraphqlError && this.detectedCapabilities === pending) {
+          this.detectedCapabilities = undefined;
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `chaingraph-ts: capability introspection failed (${reason}); falling back to stock queries`
+        );
+        return { unspentOutput: false, nodeBlockHeight: false };
+      });
+      this.detectedCapabilities = pending;
     }
+
+    const detected = await this.detectedCapabilities;
+    return {
+      unspentOutput: resolveFlag('unspentOutput', detected.unspentOutput) ?? false,
+      nodeBlockHeight: resolveFlag('nodeBlockHeight', detected.nodeBlockHeight) ?? false
+    };
   }
 
-  /**
-   * Downgrades a cached capability flag to `false` when a backend behind the endpoint (e.g. after
-   * a blue/green DNS switch) rejects a fast-path document for a missing field.
-   */
-  downgradeCapability(flag: keyof ChaingraphCapabilities) {
-    const previous = this.detectedCapabilities;
-    this.detectedCapabilities = (
-      previous
-        ? previous.catch(() => ({ unspentOutput: false, nodeBlockHeight: false }))
-        : Promise.resolve({ unspentOutput: false, nodeBlockHeight: false })
-    ).then(current => ({ ...current, [flag]: false }));
+  private downgradeCapability(flag: keyof ChaingraphCapabilities) {
+    this.downgradedCapabilities.add(flag);
   }
 
   async sendRawTransaction(rawTransactionHex: string){
@@ -334,11 +345,11 @@ export class ChaingraphClient {
   }
 
   async getLatestBlock() {
-    return await getLatestBlock.call(this);
+    return await getLatestBlock.call(this, flag => this.downgradeCapability(flag));
   }
 
   async getBlockHeight() {
-    const block = await getLatestBlock.call(this);
+    const block = await this.getLatestBlock();
     return block?.height;
   }
 
@@ -351,6 +362,11 @@ export class ChaingraphClient {
   }
 
   async getUtxosForTokenCategory(tokenCategory: string, options?: UtxoQueryOptions){
-    return await getUtxosForTokenCategory.call(this, tokenCategory, options)
+    return await getUtxosForTokenCategory.call(
+      this,
+      tokenCategory,
+      options,
+      flag => this.downgradeCapability(flag)
+    )
   }
 }
