@@ -1,12 +1,14 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { hexToBin, lockingBytecodeToCashAddress } from '@bitauth/libauth'
-import type { DocumentNode } from 'graphql'
+import { Kind, print, type DocumentNode } from 'graphql'
 import {
   ChaingraphClient,
   ChaingraphQueryError,
   type ChaingraphClientOptions,
   type ChaingraphUtxo
 } from '../src/index.js'
+import { mutationSendRawTransaction } from '../src/queries.js'
 import { operationName } from '../src/runQuery.js'
 
 const p2pkhBytecode = '76a9143fe055ae1ea27a26fa9eb52beeea22b50b68628a88ac'
@@ -332,5 +334,19 @@ describe('ChaingraphClient helper methods', () => {
     })
 
     expect(await emptyClient.getBlockHeight()).toBeUndefined()
+  })
+})
+
+describe('mutationSendRawTransaction', () => {
+  // gql.tada does not check declared variable types against the schema, but Hasura refuses a mismatch
+  it('declares the node id variable with the type from the schema', () => {
+    const schema = readFileSync(new URL('../src/generated/graphql-env.d.ts', import.meta.url), 'utf8')
+    const schemaType = schema.match(/name: 'SendTransactionRequest'.*?name: 'node_internal_id'.*?kind: 'SCALAR'; name: '(\w+)'/)?.[1]
+    const [operation] = (mutationSendRawTransaction as DocumentNode).definitions
+    if (operation.kind !== Kind.OPERATION_DEFINITION) throw new Error('expected an operation')
+    const variable = operation.variableDefinitions?.find(({ variable }) => variable.name.value === 'nodeInternalId')
+
+    expect(schemaType).toBeDefined()
+    expect(print(variable!.type)).toBe(`${schemaType}!`)
   })
 })

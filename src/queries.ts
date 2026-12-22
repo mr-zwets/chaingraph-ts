@@ -113,7 +113,7 @@ export const queryLatestBlock = graphql(`query LatestBlock {
 
 export const mutationSendRawTransaction = graphql(`mutation SendRawTransaction(
   $rawTransactionHex: String!
-  $nodeInternalId: Int!
+  $nodeInternalId: bigint!
 ) {
   send_transaction(
     request: { node_internal_id: $nodeInternalId, encoded_hex: $rawTransactionHex }

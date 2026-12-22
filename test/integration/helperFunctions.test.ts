@@ -68,4 +68,11 @@ describe('test the ChaingraphClient helperFunctions', () => {
 
     expect(blockHeight).toBeGreaterThan(900_000)
   }, 30000)
+
+  it('should reach transaction validation when broadcasting', async () => {
+    // An invalid transaction, so nothing can actually be broadcast
+    const { send_transaction } = await chaingraphClient.sendRawTransaction('00')
+
+    expect(send_transaction.validation_success).toBe(false)
+  }, 30000)
 })

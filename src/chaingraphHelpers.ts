@@ -118,7 +118,8 @@ export async function sendRawTransaction(
   const returnData = await runMutation(this.client, mutationSendRawTransaction, {
     rawTransactionHex,
     // Only default to node 1 when the instance exposes no node rows at all.
-    nodeInternalId: node?.internalId ?? 1
+    // Results return a bigint as a string, but this action only accepts it as a JSON number.
+    nodeInternalId: (node?.internalId ?? 1) as unknown as string
   })
   const { send_transaction } = returnData
   return {
